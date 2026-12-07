@@ -47,11 +47,12 @@
 
 ## Development commands
 
-初回は `prompts/phase0.md` を使って設計書を整えた上で、以下の標準コマンドを使用する。
+初回は `prompts/phase0.md` を使って設計書と前提ファイル（`Cargo.toml`）を整えた上で、以下の標準コマンドを使用する。
 
-- Setup — `reifu sync --create`
-- Status — `reifu status`
-- Link check — `reifu link --check`
-- Verify — `reifu status --quiet`
-- Sync — `reifu sync`
+- Setup — `cargo fetch`
+- Run — `cargo run`
+- Format — `cargo fmt`
+- Lint — `cargo clippy --all-targets -- -D warnings`
+- Test — `cargo test`
+- Build — `cargo build --release`
 

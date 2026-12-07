@@ -15,3 +15,6 @@ BLOCKED_REPORT.md
 .env
 .env.*
 
+# Preset-specific ignores (rust-cli)
+target/
+*.pdb

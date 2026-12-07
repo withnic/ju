@@ -4,58 +4,127 @@
 
 ## 1. 技術スタック・前提
 
-* **プリセット**: `minimal`
-* **言語 / ランタイム**: 言語非依存（設定・ドキュメント管理）
-* **リンター / フォーマッター**: （必要に応じて .reifu.jsonc の workflow.verify_steps で設定）
-* **データストア / 外部連携**: <!-- ローカルファイルのみ / SQLite / PostgreSQL 等 -->
-* **テストフレームワーク**:
+* **プリセット**: `rust-cli`
+* **言語 / ランタイム**: Rust 2021 Edition（rustc 1.82+）、Windows 11 / macOS 対応シングルバイナリ常駐
+* **フレームワーク / UI**: Tauri v2 + Vanilla HTML/CSS/JS + `tray-icon`（Node.js ビルド依存なし）
+* **推論エンジン**: `whisper-rs`（whisper.cpp バインディング。GGUF 読み込み、Windows CUDA / macOS Metal / CPU 自動切替）
+* **音声キャプチャ・音響解析**: `cpal` + `rubato`（16kHz / モノラル / f32 PCM 変換、無音・短時間ガード、音量・感情特徴量抽出）
+* **OS 連携（ホットキー / 入力）**: `global-hotkey` + `enigo` + OS ネイティブ API（Windows: `windows` crate、macOS: `objc2` / CoreGraphics）
+* **外部出力・API 連携**: `reqwest`（`rustls-tls`）+ `tokio`（ローカル HTTP エンドポイントへの非同期 JSON POST）
+* **設定 / 辞書パーサ**: `serde`, `serde_json`, `serde_yaml`, `notify`
+* **パッケージ管理・オフライン対応**: Cargo workspace（`Cargo.toml` / `Cargo.lock`）。事前 `cargo fetch` 後の `cargo check --offline` に対応
+* **リンター / フォーマッター**: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`
+* **テストフレームワーク**: `cargo test`（`crates/ju-core` の高速単体テスト、および `src-tauri` のモック結合・セキュリティテスト）
 
 ## 2. コンポーネント分割と依存方向
 
-共通アーキテクチャ規約（`docs/design/04_architecture_rules.md`）の 3 層（Presentation → Core ← Infra）と機能ごとの縦割りに従う。配置は Phase 0 で決めた言語の節（規約の A〜D）。
-
-<!-- 機能（features/）の一覧と、各機能の Presentation / Core / Infra に何を置くかを書く -->
+共通アーキテクチャ規約（`docs/design/04_architecture_rules.md` §3 B & §5 B）に従い、Core 層を独立した Cargo workspace クレート `crates/ju-core` に分離し、本体 `src-tauri` に Presentation 層と Infra 層を配置する。依存方向は **Presentation → Core ← Infra**（および調停役としての **Infra → Core**）の一方向とする。
 
 ```text
-<!-- 例: features/task/（service・repository・model）、cli/（コマンド定義） -->
+crates/ju-core/                  # 【2層目 Core】純粋ロジック専用クレート（clippy.toml で I/O・OS・NW 禁止）
+├── clippy.toml                  # 04 §5 B 準拠の禁止 API・マクロ検査
+└── src/
+    ├── lib.rs
+    ├── shared/                  # Clock トレイト、共通エラー型 JuError、共通文字列ヘルパー
+    └── features/
+        ├── config/              # AppConfig / ModeBehavior モデル、バリデーション、URL/パス形式検証
+        ├── glossary/            # voice-glossary.yaml パース、app_modes 解決、alias_modes 辞書置換
+        ├── pipeline/            # フィラー語除外、末尾句点/トリム、日英同時出力テンプレート整形
+        ├── audio/               # AudioMetadata 算出（RMS/dB・正規化音量・感情ラベル推定・無音判定）
+        └── routing/             # WSL ターミナル判定・ペーストショートカット解決・EndpointPayload 生成
+
+src-tauri/src/                   # 【本体クレート】
+├── main.rs                      # 薄いエントリーポイント（終了コード制御・Tauri 起動）
+├── lib.rs                       # Tauri Builder・DI 組み立て（結合テストの境界）
+├── presentation/                # 【1層目 Presentation】薄い入出力アダプタ
+│   ├── mod.rs
+│   ├── commands.rs              # Tauri invoke コマンド（入力検証 → Core/Orchestrator 呼び出し → DTO 返却）
+│   ├── tray.rs                  # トレイアイコン・常駐メニュー（設定/再読込/履歴/終了）
+│   └── badge.rs                 # 非フォーカス最前面状態バッジウィンドウ制御
+└── infra/                       # 【3層目 Infra】OS・I/O・外部接続・オーケストレーション
+    ├── mod.rs
+    ├── storage.rs               # canonicalize パス境界検証、config.json / history.json アトミック保存
+    ├── glossary_watcher.rs      # notify による voice-glossary.yaml 監視ホットリロード
+    ├── audio_capture.rs         # cpal + rubato 16kHz モノラル録音アダプタ（トレイト抽象化）
+    ├── whisper_engine.rs        # whisper-rs GGUF 常駐推論ワーカー（CUDA/Metal/CPU、トレイト抽象化）
+    ├── os_adapter.rs            # Windows/macOS フォアグラウンド取得・WSL判定・クリップボード遅延復元・ホットキー
+    ├── http_client.rs           # reqwest 非同期 JSON POST クライアント（トレイト抽象化）
+    └── orchestrator.rs          # 録音 → 推論 → Core 後処理 → 出力 → 履歴保存の調停（Clock/Timer DI 対応）
+
+ui/                              # 【1層目 Presentation UI】Vanilla HTML/CSS/JS（ビルド不要）
+├── index.html                   # 設定画面（マイク/GGUF/ホットキー/モード別設定/履歴20件/診断ログ）
+├── badge.html                   # 非フォーカス状態バッジ画面
+├── app.js
+└── styles.css
 ```
+
+### 2.1 依存ルールと機械検査（`04_architecture_rules.md` §5 B）
+
+* `crates/ju-core/Cargo.toml` には `serde`, `serde_json`, `serde_yaml`, `thiserror` 等のみを記述し、`tauri`, `whisper-rs`, `cpal`, `rubato`, `enigo`, `global-hotkey`, `reqwest`, `tokio`, `notify`, `windows`, `objc2` を一切追加しない。
+* `crates/ju-core/clippy.toml` に `disallowed-methods` / `disallowed-types` / `disallowed-macros` を定義し、`std::fs::*`, `std::process::Command`, `std::net::*`, `std::io::stdout`, `std::io::stderr`, `std::time::SystemTime::now`, `std::time::Instant::now`, `std::thread::sleep`, `println!`, `eprintln!`, `print!` の使用をコンパイル時に禁止する。
+* `src-tauri/src/presentation/` から `std::fs` や `reqwest` や `whisper-rs` を直接呼び出さず、`infra` 経由で実行する。
 
 ## 3. ディレクトリ構成
 
 ```text
 ju/
-├── CORE.md          # 全エージェント共通の行動規範
-├── CLAUDE.md        # Claude Code の入口（@CORE.md）
-├── AGENTS.md        # Codex CLI の入口
-├── GEMINI.md        # Gemini CLI の入口（@CORE.md）
+├── Cargo.toml                   # Workspace 定義 (members = ["crates/ju-core", "src-tauri"])
+├── Cargo.lock
+├── CORE.md                      # 全エージェント共通の行動規範
+├── CLAUDE.md
+├── AGENTS.md
+├── GEMINI.md
 ├── .reifu.jsonc
+├── crates/
+│   └── ju-core/
+│       ├── Cargo.toml
+│       ├── clippy.toml          # Core 層依存境界の機械検査
+│       └── src/
+├── src-tauri/
+│   ├── Cargo.toml
+│   ├── tauri.conf.json
+│   ├── capabilities/
+│   ├── icons/
+│   ├── src/
+│   └── tests/                   # 結合・セキュリティテスト（モック使用）
+├── ui/                          # Vanilla HTML/CSS/JS
 ├── docs/
 │   ├── agents/
-│   │   └── agy.md   # Antigravity の入口（reifu sync で .agents/rules/ に書き出す）
 │   ├── design/
 │   ├── prompts/
 │   └── specs/
 └── prompts/
-    ├── README.md
-    ├── phase0.md
-    ├── add_feature.md
-    ├── review.md
-    └── phases/
 ```
 
 ## 4. セキュリティ境界・環境差異
 
-* **ファイル操作境界**: プロジェクトルート外へのアクセス・シンボリックリンク脱出を禁止する。
-* **OS / WSL 差異**: パス区切り・改行コード（LF 統一）・実行権限の扱いを明記する。
+* **ファイル操作境界**:
+  * 設定・履歴ファイルはアプリデータディレクトリ配下に限定し、保存対象ディレクトリを `canonicalize` して境界外への書き込み・シンボリックリンク脱出を拒否する。
+  * ユーザーが指定するモデルファイル（`.gguf`）および辞書ファイル（`voice-glossary.yaml`）は、`..` セグメントの拒否および `canonicalize` による実パス検証を行った上で読み取り専用として開く。
+* **ネットワーク境界**:
+  * 外部クラウド音声認識 API への送信機能は持たない。
+  * HTTP エンドポイント出力先は既定でループバック（`127.0.0.1` / `localhost` / `[::1]`）のみ許可し、外部 LAN/ホストへの送信は `allow_external_endpoints == true` の明示設定時のみ許可する。
+* **Windows / macOS / WSL 環境差異**:
+  * **Windows**: `GetForegroundWindow` + `GetWindowThreadProcessId` + `QueryFullProcessImageNameW` でプロセス名を取得。WSL ターミナル（`WindowsTerminal.exe`, `mintty.exe`, `wezterm-gui.exe`, `Alacritty.exe`, `conhost.exe`）は `Ctrl+Shift+V`、通常アプリおよび WSLg GUI（`msrdc.exe`）は `Ctrl+V` を送出する。スタートアップ登録は Windows レジストリ `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 等のユーザー領域のみを扱う（管理者権限不要）。GPU は CUDA を優先し失敗時は CPU へフォールバックする。
+  * **macOS**: `NSWorkspace` でフォアグラウンドアプリを取得し、`Cmd+V` を送出する。`AXIsProcessTrusted` でアクセシビリティ権限を確認し、不足時はエラー状態と設定画面への誘導を表示する。GPU は Metal を優先し失敗時は CPU へフォールバックする。
+  * **文字コード・改行**: 全ソースコード・設定・ドキュメントを UTF-8（BOM なし）・LF（`\n`）に統一する。
+* **テスト・オフラインビルド制約**:
+  * `whisper-rs` 等のネイティブ依存ビルドは重いため、Cargo feature（例: `real-whisper`, `real-audio` 等、またはトレイトによる注入）により、CI・自動検証ではモック実装でも全パイプライン・結合テストが高速実行できるようにする。実機モデル・デバイスを使ったテストは `#[ignore]` として分離する。
 
 ## 5. テスト戦略
 
-1. **単体テスト**:
-2. **結合 / E2E テスト**:
-3. **完了検証コマンド**: `.reifu.jsonc` の `workflow.verify_steps` と `reifu hook verify` で自動検証する。
+1. **単体テスト（`crates/ju-core`）**:
+   * 辞書パース（`hex_modes` エイリアス含む）、モード解決、`global`/モード限定/`context_only` 除外置換、フィラー語除外（文頭・文中・単独）、日英同時出力テンプレート、音響メタデータ（RMS/dB・正規化音量・感情推定・無音スキップ）、WSL プロセス判定・ショートカット選択、URL/パス入力検証をすべて純粋関数として高速テストする。
+2. **結合テスト（`src-tauri/tests/`）**:
+   * 推論エンジン・音声キャプチャ・OS アダプタ・HTTP クライアント・時計/タイマーをトレイト経由でモック差し替えし、ホットキー押下→無音スキップ、Hold/Toggle 録音→推論→フィラー/辞書→WSL `Ctrl+Shift+V` + 遅延クリップボード復元→非同期 HTTP POST→履歴 20 件ローテーションの E2E シナリオを実時間待機なし（ミリ秒単位または偽時計）で検証する。
+3. **セキュリティ・永続化テスト**:
+   * `..` を含むパストラバーサル入力の拒否、`allow_external_endpoints == false` 時の外部 URL 拒否、`config.json` / `history.json` の一時ファイル＋`sync_all`＋`rename` アトミック保存、不正 YAML 時の安全なフォールバックを検証する。
+4. **完了検証コマンド**:
+   * `reifu hook verify`（`.reifu.jsonc` の `hooks.verify_command` / `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --lib` 等）で一括検証する。
 
 ## 6. 設計判断・ハマりどころメモ（ADR）
 
-<!-- 開発中に行った重要な技術選定・却下案・環境固有の落とし穴を日付付きで簡潔に記録する -->
-
-* （例）`YYYY-MM-DD`: 採用した判断と理由
+* `2026-12-07`: **Core 層の別クレート分離（`crates/ju-core`）** — `docs/design/04_architecture_rules.md` §5 B に従い、`clippy.toml` による `disallowed-*` 検査を厳格かつ確実に機能させるため、`ju-core` を独立クレートとして分離した。
+* `2026-12-07`: **フロントエンドの Vanilla HTML/CSS/JS 採用** — Node.js / npm ビルドパイプラインへの依存を排除し、Cargo 単体での高速ビルド・オフラインビルドを容易にするため採用した。
+* `2026-12-07`: **実機ネイティブ依存のトレイト抽象化と偽時計 DI** — `whisper-rs`・`cpal`・`enigo`・`reqwest`・クリップボード復元遅延・ホットリロードデバウンスをすべてトレイト／依存注入で差し替え可能とし、実時間 `sleep` や実ハードウェアなしで結合テストを数秒以内に完走させる設計とした。
+* `2026-12-07`: **Toranomaki YAML 互換エイリアス（`hex_modes`）** — 既存の `voice-glossary.yaml` を変換なしでそのまま読み込めるよう、`VoiceGlossary.app_modes` に `#[serde(default, alias = "hex_modes")]` を付与する。

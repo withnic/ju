@@ -2,6 +2,18 @@
   "context": {
     "fileName": "GEMINI.md"
   },
+  "hooks": {
+    "AfterAgent": [
+      {
+        "hooks": [
+          {
+            "command": "reifu hook verify",
+            "type": "command"
+          }
+        ]
+      }
+    ]
+  },
   "tools": {
     "allowed": [
       "run_shell_command(*)"
