@@ -16,14 +16,16 @@
 
 ## 3. 今回の実装タスク
 
-1. **Tauri コマンド & 状態管理（`src-tauri/src/presentation/commands.rs`, `src-tauri/src/lib.rs`, `src-tauri/src/main.rs`）**:
+1. **Tauri v2 導入・コマンド & 状態管理（`src-tauri/Cargo.toml`, `src-tauri/tauri.conf.json`, `src-tauri/capabilities/`, `src-tauri/icons/`, `src-tauri/src/presentation/commands.rs`, `src-tauri/src/lib.rs`, `src-tauri/src/main.rs`）**:
+   * `src-tauri/Cargo.toml` へ `tauri` v2 等を追加し、`tauri::generate_context!()` 用に `src-tauri/icons/` へ最小アイコンを配置する。
+   * `src-tauri/tauri.conf.json` に厳格 CSP（`default-src 'self'`、外部スクリプト禁止）を設定し、`src-tauri/capabilities/` には必要な最小限の権限のみを付与する。
    * 以下の Tauri invoke コマンドを実装する：
      * 設定取得・保存（`get_config`, `save_config` — Core バリデーション & Infra アトミック保存、スタートアップ登録同期、ホットキー/辞書監視の再反映）
      * モデル再読込（`reload_model`）
      * 入力マイクデバイス一覧取得（`list_input_devices`）
      * 現在の辞書・モード一覧取得（`get_glossary_summary`）
      * 直近履歴 20 件取得（`get_history`）
-     * 診断ログ文字列取得（`get_diagnostics` — OS、モデル状態、辞書状態、直近エラー、プライバシー配慮済みのサマリー）
+     * 診断ログ文字列取得（`get_diagnostics` — OS、モデル状態、辞書状態、直近エラーのみを含め、ホームディレクトリパスはマスクし、認識本文や URL 資格情報は含めない）
      * 状態取得 / アクセシビリティ権限誘導確認（`get_status`）
    * ウィンドウを閉じる操作（`CloseRequested`）時にプロセスを終了せずウィンドウを非表示にし、タスクトレイ常駐を継続する。
 2. **タスクトレイ常駐（`src-tauri/src/presentation/tray.rs`）**:
@@ -51,7 +53,7 @@
     3. 日英同時出力（`BilingualJaEn` テンプレート展開）+ HTTP エンドポイント非同期 JSON POST（`AudioMetadata` 含む）
     4. 無音・最小発話時間未満での自動スキップ（推論・ペースト・履歴追加が行われないこと）
     5. 不正設定保存（パストラバーサル / 未許可外部 URL）時のエラー返却と既存設定保護
-    6. 履歴 20 件上限ローテーションおよび診断ログ生成（個人情報が含まれないこと）
+    6. 履歴 20 件上限ローテーションおよび診断ログ生成（ホームパスがマスクされ、認識本文や URL 資格情報等の個人情報が含まれないこと）
 * すべてパスした上で、`docs/specs/001_initial_mvp.md` のチェックリスト項目と整合していることを確認し、満たした項目を更新する。
 
 ## 5. 完了条件

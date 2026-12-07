@@ -7,13 +7,13 @@
 * **プリセット**: `rust-cli`
 * **言語 / ランタイム**: Rust 2021 Edition（rustc 1.82+）、Windows 11 / macOS 対応シングルバイナリ常駐
 * **フレームワーク / UI**: Tauri v2 + Vanilla HTML/CSS/JS + `tray-icon`（Node.js ビルド依存なし）
-* **推論エンジン**: `whisper-rs`（whisper.cpp バインディング。GGUF 読み込み、Windows CUDA / macOS Metal / CPU 自動切替）
+* **推論エンジン**: `whisper-rs`（whisper.cpp バインディング。GGUF 読み込み、Windows CUDA / macOS Metal / CPU 自動切替。任意 Cargo feature `real-whisper`〔既定オフ、サブ feature に `cuda` / `metal`〕とし、既定ビルド・テストは `cmake`/`libclang`/実モデルなしで完走する）
 * **音声キャプチャ・音響解析**: `cpal` + `rubato`（16kHz / モノラル / f32 PCM 変換、無音・短時間ガード、音量・感情特徴量抽出）
 * **OS 連携（ホットキー / 入力）**: `global-hotkey` + `enigo` + OS ネイティブ API（Windows: `windows` crate、macOS: `objc2` / CoreGraphics）
 * **外部出力・API 連携**: `reqwest`（`rustls-tls`）+ `tokio`（ローカル HTTP エンドポイントへの非同期 JSON POST）
-* **設定 / 辞書パーサ**: `serde`, `serde_json`, `serde_yaml`, `notify`
+* **設定 / 辞書パーサ・URL 検証**: `serde`, `serde_json`, `serde_yaml`, `url`（`ju-core` の純粋 URL 検証用）, `notify`
 * **パッケージ管理・オフライン対応**: Cargo workspace（`Cargo.toml` / `Cargo.lock`）。事前 `cargo fetch` 後の `cargo check --offline` に対応
-* **リンター / フォーマッター**: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`
+* **リンター / フォーマッター**: `cargo fmt --check`, `cargo clippy --all-targets`（`ju-core` 境界違反は `#![deny(...)]` で常にエラー化）
 * **テストフレームワーク**: `cargo test`（`crates/ju-core` の高速単体テスト、および `src-tauri` のモック結合・セキュリティテスト）
 
 ## 2. コンポーネント分割と依存方向
@@ -25,7 +25,7 @@ crates/ju-core/                  # 【2層目 Core】純粋ロジック専用ク
 ├── clippy.toml                  # 04 §5 B 準拠の禁止 API・マクロ検査
 └── src/
     ├── lib.rs
-    ├── shared/                  # Clock トレイト、共通エラー型 JuError、共通文字列ヘルパー
+    ├── shared/                  # Clock トレイト、共通エラー型 JuError
     └── features/
         ├── config/              # AppConfig / ModeBehavior モデル、バリデーション、URL/パス形式検証
         ├── glossary/            # voice-glossary.yaml パース、app_modes 解決、alias_modes 辞書置換
@@ -60,8 +60,8 @@ ui/                              # 【1層目 Presentation UI】Vanilla HTML/CSS
 
 ### 2.1 依存ルールと機械検査（`04_architecture_rules.md` §5 B）
 
-* `crates/ju-core/Cargo.toml` には `serde`, `serde_json`, `serde_yaml`, `thiserror` 等のみを記述し、`tauri`, `whisper-rs`, `cpal`, `rubato`, `enigo`, `global-hotkey`, `reqwest`, `tokio`, `notify`, `windows`, `objc2` を一切追加しない。
-* `crates/ju-core/clippy.toml` に `disallowed-methods` / `disallowed-types` / `disallowed-macros` を定義し、`std::fs::*`, `std::process::Command`, `std::net::*`, `std::io::stdout`, `std::io::stderr`, `std::time::SystemTime::now`, `std::time::Instant::now`, `std::thread::sleep`, `println!`, `eprintln!`, `print!` の使用をコンパイル時に禁止する。
+* `crates/ju-core/Cargo.toml` には `serde`, `serde_json`, `serde_yaml`, `thiserror`, `url` 等のみを記述し、`tauri`, `whisper-rs`, `cpal`, `rubato`, `enigo`, `global-hotkey`, `reqwest`, `tokio`, `notify`, `windows`, `objc2` を一切追加しない。
+* `crates/ju-core/clippy.toml` はワイルドカード（`*`）非対応のため、`disallowed-methods` / `disallowed-types` / `disallowed-macros` に完全修飾パス（`std::fs::read`, `std::fs::read_to_string`, `std::fs::write`, `std::fs::File`, `std::path::Path::exists`, `std::path::Path::canonicalize`, `std::path::Path::metadata`, `std::process::Command`, `std::net::TcpStream`, `std::io::stdout`, `std::io::stderr`, `std::time::SystemTime::now`, `std::time::Instant::now`, `std::thread::sleep`, `std::println`, `std::eprintln`, `std::print`, `std::eprint` 等）を列挙する。さらに `crates/ju-core/src/lib.rs` 先頭に `#![deny(clippy::disallowed_methods, clippy::disallowed_types, clippy::disallowed_macros)]` を指定し、`-D warnings` なしの `cargo clippy --all-targets` でも違反を確実にエラー化する。
 * `src-tauri/src/presentation/` から `std::fs` や `reqwest` や `whisper-rs` を直接呼び出さず、`infra` 経由で実行する。
 
 ## 3. ディレクトリ構成
@@ -99,13 +99,14 @@ ju/
 ## 4. セキュリティ境界・環境差異
 
 * **ファイル操作境界**:
-  * 設定・履歴ファイルはアプリデータディレクトリ配下に限定し、保存対象ディレクトリを `canonicalize` して境界外への書き込み・シンボリックリンク脱出を拒否する。
-  * ユーザーが指定するモデルファイル（`.gguf`）および辞書ファイル（`voice-glossary.yaml`）は、`..` セグメントの拒否および `canonicalize` による実パス検証を行った上で読み取り専用として開く。
-* **ネットワーク境界**:
+  * 設定・履歴ファイルはアプリデータディレクトリ配下に限定し、`config.json` / `history.json` の未作成時を含め親ディレクトリを `canonicalize` して境界外への書き込み・シンボリックリンク脱出を拒否する。保存対象ファイルが既存の場合は `symlink_metadata` でシンボリックリンク自体への上書きも拒否する。
+  * ユーザーが指定するモデルファイル（`.gguf`）および辞書ファイル（`voice-glossary.yaml`）は、NUL バイト・`..` セグメントの拒否および `canonicalize`・`symlink_metadata`・`is_file()` 検証を行った上で読み取り専用として開く。
+* **ネットワーク・UI セキュリティ境界**:
   * 外部クラウド音声認識 API への送信機能は持たない。
-  * HTTP エンドポイント出力先は既定でループバック（`127.0.0.1` / `localhost` / `[::1]`）のみ許可し、外部 LAN/ホストへの送信は `allow_external_endpoints == true` の明示設定時のみ許可する。
+  * HTTP エンドポイント出力先は `url` クレートで検証し、userinfo なし・`http`/`https` のみ、かつ既定ではループバック（`localhost` / `IpAddr::is_loopback()`：`127.0.0.1` / `[::1]` 等）のみ許可する。外部ホストへの送信は `allow_external_endpoints == true` の明示設定時のみ許可する。HTTP クライアントは `reqwest::redirect::Policy::none()` でリダイレクトを無効化し SSRF 迂回を防止する。
+  * Tauri v2 の `tauri.conf.json` では厳格 CSP（`default-src 'self'`、外部スクリプト禁止）と最小 `capabilities/` のみを許可し、UI 側では `textContent` のみを使用して XSS を防ぐ。診断ログ（`get_diagnostics`）ではホームディレクトリパスをマスクし、認識本文や URL 資格情報を含めない。
 * **Windows / macOS / WSL 環境差異**:
-  * **Windows**: `GetForegroundWindow` + `GetWindowThreadProcessId` + `QueryFullProcessImageNameW` でプロセス名を取得。WSL ターミナル（`WindowsTerminal.exe`, `mintty.exe`, `wezterm-gui.exe`, `Alacritty.exe`, `conhost.exe`）は `Ctrl+Shift+V`、通常アプリおよび WSLg GUI（`msrdc.exe`）は `Ctrl+V` を送出する。スタートアップ登録は Windows レジストリ `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 等のユーザー領域のみを扱う（管理者権限不要）。GPU は CUDA を優先し失敗時は CPU へフォールバックする。
+  * **Windows**: `GetForegroundWindow` + `GetWindowThreadProcessId` + `QueryFullProcessImageNameW` でプロセス名を取得。WSL ターミナル（`WindowsTerminal.exe`, `mintty.exe`, `wezterm-gui.exe`, `Alacritty.exe`, `conhost.exe`）は `Ctrl+Shift+V`、通常アプリおよび WSLg GUI（`msrdc.exe`）は `Ctrl+V` を送出する。スタートアップ登録は Windows レジストリ `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 等のユーザー領域のみを扱い（管理者権限不要）、空白を含むパス対策として実行ファイルパスを二重引用符で囲んで（`"\"<exe_path>\""`）登録する。GPU は CUDA を優先し失敗時は CPU へフォールバックする。
   * **macOS**: `NSWorkspace` でフォアグラウンドアプリを取得し、`Cmd+V` を送出する。`AXIsProcessTrusted` でアクセシビリティ権限を確認し、不足時はエラー状態と設定画面への誘導を表示する。GPU は Metal を優先し失敗時は CPU へフォールバックする。
   * **文字コード・改行**: 全ソースコード・設定・ドキュメントを UTF-8（BOM なし）・LF（`\n`）に統一する。
 * **テスト・オフラインビルド制約**:
@@ -120,7 +121,7 @@ ju/
 3. **セキュリティ・永続化テスト**:
    * `..` を含むパストラバーサル入力の拒否、`allow_external_endpoints == false` 時の外部 URL 拒否、`config.json` / `history.json` の一時ファイル＋`sync_all`＋`rename` アトミック保存、不正 YAML 時の安全なフォールバックを検証する。
 4. **完了検証コマンド**:
-   * `reifu hook verify`（`.reifu.jsonc` の `hooks.verify_command` / `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --lib` 等）で一括検証する。
+   * `reifu hook verify`（`.reifu.jsonc` の `hooks.verify_command` / `cargo fmt --check`, `cargo clippy --all-targets`, `cargo test`）で一括検証する。
 
 ## 6. 設計判断・ハマりどころメモ（ADR）
 
@@ -128,3 +129,4 @@ ju/
 * `2026-12-07`: **フロントエンドの Vanilla HTML/CSS/JS 採用** — Node.js / npm ビルドパイプラインへの依存を排除し、Cargo 単体での高速ビルド・オフラインビルドを容易にするため採用した。
 * `2026-12-07`: **実機ネイティブ依存のトレイト抽象化と偽時計 DI** — `whisper-rs`・`cpal`・`enigo`・`reqwest`・クリップボード復元遅延・ホットリロードデバウンスをすべてトレイト／依存注入で差し替え可能とし、実時間 `sleep` や実ハードウェアなしで結合テストを数秒以内に完走させる設計とした。
 * `2026-12-07`: **Toranomaki YAML 互換エイリアス（`hex_modes`）** — 既存の `voice-glossary.yaml` を変換なしでそのまま読み込めるよう、`VoiceGlossary.app_modes` に `#[serde(default, alias = "hex_modes")]` を付与する。
+* `2026-12-07`: **`real-whisper` feature の既定オフ化と `tauri` 導入の Phase 4 遅延** — `whisper-rs`（`cmake`/`libclang`/CUDA SDK 必須）と `tauri`（数十クレートのコンパイル）を Phase 1〜3 の必須ビルド対象に含めるとステップ制限時間（30m）や非 GPU 環境での検証を阻害するため、`whisper-rs` は任意 feature `real-whisper`（既定オフ、サブ feature `cuda` / `metal`）として分離し、`src-tauri` への `tauri` v2 導入は Phase 4 まで遅延させる判断とした。

@@ -8,9 +8,9 @@
 | :---- | :---- |
 | **アクティブアプリ（`active_app`）** | 録音開始時または出力時にフォアグラウンドにあるウィンドウの実行ファイル名 / アプリ名（例: `WindowsTerminal.exe`, `Code.exe`, `Terminal`）。 |
 | **アプリグループ / モード（`mode_name`）** | `voice-glossary.yaml` の `app_modes`（互換キー `hex_modes`）で定義される、プロセス名リストから解決される論理モード名（例: `"プログラミング"`）。複数一致時は定義順・最長一致など決定的な順序（ソート済みキー順）で解決する。 |
-| **モード挙動（`ModeBehavior`）** | モード単位の動作上書き設定（`initial_prompt`, `language_output`, `bilingual_template`, `remove_fillers`, `strip_trailing_period`, `paste_shortcut_override`, `output_destination`, `endpoint_url`, `disabled`）。`disabled == true` のモードでは後処理・出力を行わないか、既定の無効扱いルールに従う（詳細は §4 参照）。 |
+| **モード挙動（`ModeBehavior`）** | モード単位の動作上書き設定（`initial_prompt`, `language_output`, `bilingual_template`, `remove_fillers`, `strip_trailing_period`, `paste_shortcut_override`, `output_destination`, `endpoint_url`, `disabled`）。`disabled == true` のモードでは推論・後処理・出力・履歴保存をすべてスキップし、即座に `Idle` へ戻る。アクティブアプリが `app_modes` のいずれにも一致しない場合は既定挙動（`JapaneseOnly`, `bilingual_template: "{ja}\n{en}"`, `remove_fillers: true`, `strip_trailing_period: false`, `paste_shortcut_override: None`, `output_destination: config.default_output_destination`, `endpoint_url: config.default_endpoint_url`, `disabled: false`）を使用する。 |
 | **フィラー語除外** | `AppConfig.filler_words` に含まれる語（「あ」「あー」「え」「えー」「う」「うーん」「えーと」「あのー」等）について、単独発話、文頭、および句読点・空白で区切られた文中のフィラー語を除外する。 |
-| **Toranomaki 辞書置換（`VoiceGlossary`）** | `voice-glossary.yaml` の `terms` に基づき、文字列中の `aliases` を `term` へ置換する。**適用条件**: `alias_modes` において現在の解決済みモードまたは `"global"` が指定された `aliases` のみ機械置換する。`context_only == true` かつ該当語の対象モードが未指定または `[]` の場合は機械置換を行わない（ヒント用途のみ）。長い alias を優先して置換し、部分一致による二重置換を防ぐ。 |
+| **Toranomaki 辞書置換（`VoiceGlossary`）** | `voice-glossary.yaml` の `terms` に基づき、文字列中の `aliases` を `term` へ置換する。**適用条件**: (1) `alias` が `alias_modes` に記載されている場合、値が `"global"` なら全モードで適用し、`Modes(vec)` なら解決済み `matched_mode` が含まれる場合のみ適用する（`[]` は不適用）。(2) `alias` が `alias_modes` に未記載の場合、`context_only == false` なら全モードで適用し、`context_only == true` なら機械置換を行わない（ヒント用途のみ）。置換は「単一パス最長一致（長い alias を優先し、置換済み区間を再走査しない）」で行い、部分一致による二重置換を防ぐ。 |
 | **音響メタデータ（`AudioMetadata`）** | 録音波形（16kHz / モノラル / f32 PCM）から算出する発話メタデータ。`duration_ms`、平均/基準 `rms_db`、`normalized_volume`（`0.0〜1.0`）、推定感情ラベル `estimated_emotion`（`"neutral" \| "joy" \| "anger" \| "sadness" \| "excitement"`）を保持する。 |
 | **WSL ターミナル判定** | `active_app`（大小文字非依存比較または正規化後比較）が `wsl_terminal_processes`（既定: `WindowsTerminal.exe`, `mintty.exe`, `wezterm-gui.exe`, `Alacritty.exe`, `conhost.exe`）に含まれる場合、Windows では `Ctrl+Shift+V` を選択する。WSLg GUI（`msrdc.exe`）および一般 Windows アプリは `Ctrl+V`、macOS は `Cmd+V` を選択する。モードの `paste_shortcut_override` が指定されている場合はそれを最優先する。 |
 | **日英同時出力フォーマット** | `LanguageOutputMode::BilingualJaEn` 選択時、`bilingual_template`（例: `"{ja}\n{en}"`）の `{ja}` と `{en}` プレースホルダを日本語文字起こし結果と英語翻訳結果で置換する。 |
@@ -43,9 +43,10 @@ pub enum LanguageOutputMode {
     BilingualJaEn,
 }
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum OutputDestination {
+    #[default]
     ActiveWindowPaste,
     HttpEndpoint,
     Both,
@@ -84,17 +85,19 @@ pub struct ModeBehavior {
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
+#[serde(default)]
 pub struct AppConfig {
     pub model_path: String,
     pub glossary_path: String,
     pub input_device_name: Option<String>,
     pub hotkey: String,
     pub trigger_mode: RecordingTriggerMode,
+    pub startup_enabled: bool, // 既定 false（Windows スタートアップ登録同期用）
     pub min_duration_ms: u64,
     pub silence_rms_threshold: f32,
     pub filler_words: Vec<String>,
+    pub default_output_destination: OutputDestination, // 既定 ActiveWindowPaste
     pub default_endpoint_url: Option<String>,
-    #[serde(default)]
     pub allow_external_endpoints: bool,
     pub restore_clipboard: bool,
     pub clipboard_restore_delay_ms: u64,
@@ -151,18 +154,19 @@ pub struct TranscriptionRecord {
 1. **`config.json`**: `AppConfig` をシリアライズして保存（バージョンフィールドやスキーマ拡張用フィールドを追加する場合は `#[serde(default)]` で後方互換を維持）。
 2. **`history.json`**: `Vec<TranscriptionRecord>` を新しい順で最大 **20 件** 保持（21 件目以降は末尾を切り詰め）。
 3. **`voice-glossary.yaml`**: 外部指定された Toranomaki 辞書 YAML を読み取り専用でパースし、`notify` で変更監視してホットリロードする。
-4. **アトミック保存手順**: `config.json` および `history.json` の書き込みは、同一ディレクトリ内に一時ファイル（例: `.config.json.tmp.<pid>`）を作成して書き込み、`file.sync_all()` 実行後に `std::fs::rename` で置換する。
+4. **アトミック保存手順**: `config.json` および `history.json` の書き込み前に、親ディレクトリを `canonicalize` して境界外でないことを確認し、保存対象パスが既存なら `symlink_metadata` でシンボリックリンクでないことを検証する。その上で同一ディレクトリ内に衝突しない一時ファイル（例: `.config.json.tmp.<pid>.<counter>`）を作成して書き込み、`file.sync_all()` 実行後に `std::fs::rename` で置換する。
 
 ## 3. バリデーション・セキュリティ制約
 
 * **許可される入力形式**:
-  * `model_path` / `glossary_path`: 相対パスの `..` 遡上を含まない正当なローカルファイルパス（拡張子 `.gguf` / `.yaml`・`.yml` 推奨）。設定・辞書・モデル読み書き時はベースディレクトリ配下または明示指定された実在パスの `canonicalize` 検証を行う。
-  * `endpoint_url` / `default_endpoint_url`: `http://` または `https://` スキームの正当な URL。既定（`allow_external_endpoints == false`）ではホストがループバック（`127.0.0.1`, `localhost`, `[::1]`）のみ許可する。外部ホストへの送信は `allow_external_endpoints == true` の明示設定時のみ許可する。
+  * `model_path` / `glossary_path`: `ju-core` では NUL バイトおよび `..` コンポーネントを含まないことを字句検証し、Infra 層（`storage.rs`）ではベースディレクトリ配下または明示指定された実在パスに対して `canonicalize`・`symlink_metadata`・`is_file()` 検証を行う（拡張子 `.gguf` / `.yaml`・`.yml` 推奨）。
+  * `endpoint_url` / `default_endpoint_url`: `url` クレートでパースし、`http` または `https` スキームのみ許可、userinfo（`user:pass@`）を拒否する。既定（`allow_external_endpoints == false`）ではホストが `localhost` または `IpAddr::is_loopback()`（`127.0.0.1`, `[::1]` 等）のみ許可する。外部ホストへの送信は `allow_external_endpoints == true` の明示設定時のみ許可する。`default_endpoint_url` と各 `ModeBehavior.endpoint_url` の双方を検証し、HTTP クライアント側ではリダイレクト無効（`Policy::none()`）とする。
   * 数値パラメータ: `min_duration_ms` は `50..=10_000`、`silence_rms_threshold` は `0.0..=1.0`（有限数 `is_finite()`）、`clipboard_restore_delay_ms` は `0..=5_000`。
+  * `mode_behaviors`: 各要素の `mode_name` は空白トリム後に非空であり、`mode_behaviors` 内で重複しないこと。
 * **拒否する入力（パストラバーサル / コマンド・URL インジェクション / 境界外値）**:
-  * `..` コンポーネントを含むパス、ベースディレクトリ境界外を指すシンボリックリンク解決結果。
-  * ループバック以外の URL（`allow_external_endpoints == false` 時）、`file://` や `javascript:` 等の非 HTTP スキーム。
-  * `NaN` / `Infinity` を含む音響サンプルや閾値、空のホットキー文字列。
+  * NUL バイトや `..` コンポーネントを含むパス、ベースディレクトリ境界外を指すシンボリックリンク解決結果、保存対象パス自体がシンボリックリンクである場合。
+  * ループバック以外の URL（`allow_external_endpoints == false` 時）、`http://127.0.0.1.evil.com` 等のホスト偽装、userinfo を含む URL、`file://` や `javascript:` 等の非 HTTP スキーム。
+  * `NaN` / `Infinity` を含む音響サンプルや閾値、空のホットキー文字列、空または重複した `mode_name`。
 * **デフォルト値・NULL / 空値の扱い**:
   * 初回起動時（`config.json` 不在時）は安全な既定値（`min_duration_ms: 250`, `silence_rms_threshold: 0.01`, `restore_clipboard: true`, `clipboard_restore_delay_ms: 150`, `allow_external_endpoints: false`, 代表的フィラーリスト、WSL ターミナルプロセス一覧）で初期化する。
   * `voice-glossary.yaml` 未設定・空ファイル時は空の `VoiceGlossary` として扱い、文字起こしパイプライン自体は停止させない。
@@ -174,7 +178,7 @@ pub struct TranscriptionRecord {
 | :---- | :---- | :---- |
 | `Idle` | ホットキー押下（`Hold` 押下 / `Toggle` 1回目押下） | 録音開始、フォアグラウンド `active_app` を取得、`Recording` へ遷移（50ms 以内）。 |
 | `Recording` | 経過秒数を定期更新 / ホットキー解放（`Hold`）または再押下（`Toggle`） | 録音停止し、PCM バッファと `AudioMetadata` を生成。 |
-| `Recording` → `Idle` | `duration_ms < min_duration_ms` または `rms < silence_rms_threshold` | 無音・短時間誤爆として推論をスキップし、`Idle` へ戻る。 |
+| `Recording` → `Idle` | `duration_ms < min_duration_ms` または `rms < silence_rms_threshold`、あるいは解決済みモードが `disabled == true` の場合 | 無音・短時間誤爆・無効モードとして推論・後処理・出力・履歴保存をすべてスキップし、`Idle` へ戻る。 |
 | `Transcribing` | 有効発話あり | GGUF モデルで文字起こし（必要時英語翻訳も）を実行し、Core 後処理パイプラインを適用。 |
 | `Outputting` | 後処理後テキストが非空 & 対象モードが `disabled == false` | `ActiveWindowPaste` / `HttpEndpoint` / `Both` に応じてペースト（+遅延クリップボード復元）および非同期 HTTP POST を実行し、履歴（最大 20 件）を更新して `Idle` へ戻る。 |
 | `Error` | モデル未ロード・録音失敗・権限不足・不正設定等 | 状態バッジにエラー種別を表示し、診断ログへ記録。設定修正や再読込操作で `Idle` へ復帰。 |
