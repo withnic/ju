@@ -1,0 +1,29 @@
+{
+  "context": {
+    "fileName": "GEMINI.md"
+  },
+  "tools": {
+    "allowed": [
+      "run_shell_command(*)"
+    ],
+    "exclude": [
+      "run_shell_command(reifu codex trust*)",
+      "run_shell_command(reifu trust*)",
+      "run_shell_command(reifu limits clear*)",
+      "run_shell_command(reifu gate approve*)",
+      "run_shell_command(reifu preset apply*)",
+      "run_shell_command(reifu update*)",
+      "run_shell_command(git push *)",
+      "run_shell_command(git push*)",
+      "run_shell_command(git reset --hard*)",
+      "run_shell_command(git clean*)",
+      "run_shell_command(git checkout -- *)",
+      "run_shell_command(git branch -D*)",
+      "run_shell_command(rm -rf *)",
+      "run_shell_command(Remove-Item*-Recurse*)",
+      "run_shell_command(rd /s*)",
+      "run_shell_command(rmdir /s*)",
+      "run_shell_command(del /s*)"
+    ]
+  }
+}

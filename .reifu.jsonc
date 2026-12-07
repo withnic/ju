@@ -1,0 +1,18 @@
+{
+  // Project settings managed by reifu (Single Source of Truth).
+  // Edit this file and run `reifu sync` to propagate changes to all agents.
+  "version": 1,
+  "project": {"name":"ju","preset":"minimal"},
+  "agents": {"targets":["claude","codex","gemini"],"create_missing":false,"gemini_context_file":"GEMINI.md"},
+  "links": {"mode":"auto","targets":[]},
+  "permissions": {
+    // Add project commands here or import additions with reifu sync --import.
+    "allow_commands": ["*"],
+    "deny_commands": ["reifu codex trust*","reifu trust*","reifu limits clear*","reifu gate approve*","reifu preset apply*","reifu update*","git push *","git push*","git reset --hard*","git clean*","git checkout -- *","git branch -D*","rm -rf *","Remove-Item*-Recurse*","rd /s*","rmdir /s*","del /s*"],
+    "deny_paths": [".env",".env.*","**/.env","**/.env.*"]
+  },
+  "sandbox": {"mode":"workspace-write","approval_policy":"never","network_access":true},
+  "hooks": {"verify_command":"","verify_command_windows":"","verify_command_unix":""},
+  // Preset workflow: require_files / commands / verify_steps / gitignore.
+  "workflow": {"stack":"言語非依存（設定・ドキュメント管理）","linter":"（必要に応じて .reifu.jsonc の workflow.verify_steps で設定）","commands":[{"step":"Setup","run":"reifu sync --create"},{"step":"Status","run":"reifu status"},{"step":"Link check","run":"reifu link --check"},{"step":"Verify","run":"reifu status --quiet"},{"step":"Sync","run":"reifu sync"}],"step_timeout":"30m"}
+}

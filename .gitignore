@@ -1,0 +1,17 @@
+# Reifu runtime / lock / temporary files
+.reifu/
+.reifu.run.json
+.reifu.jsonc.bak
+.reifu.state.json
+.reifu.lock
+.reifu.tmp.*
+BLOCKED_REPORT.md
+
+# AI agent local settings (may contain personal overrides or secrets)
+.claude/settings.local.json
+.gemini/settings.local.json
+
+# Secrets
+.env
+.env.*
+

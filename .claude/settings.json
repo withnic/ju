@@ -1,0 +1,51 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(*)"
+    ],
+    "deny": [
+      "Bash(reifu codex trust*)",
+      "Bash(reifu trust*)",
+      "Bash(reifu limits clear*)",
+      "Bash(reifu gate approve*)",
+      "Bash(reifu preset apply*)",
+      "Bash(reifu update*)",
+      "Bash(git push *)",
+      "Bash(git push*)",
+      "Bash(git reset --hard*)",
+      "Bash(git clean*)",
+      "Bash(git checkout -- *)",
+      "Bash(git branch -D*)",
+      "Bash(rm -rf *)",
+      "Bash(Remove-Item*-Recurse*)",
+      "Bash(rd /s*)",
+      "Bash(rmdir /s*)",
+      "Bash(del /s*)",
+      "Read(.env)",
+      "Read(.env.*)",
+      "Read(**/.env)",
+      "Read(**/.env.*)",
+      "Edit(.env)",
+      "Edit(.env.*)",
+      "Edit(**/.env)",
+      "Edit(**/.env.*)",
+      "Edit(.claude/settings.json)",
+      "Edit(.codex/config.toml)",
+      "Edit(.gemini/settings.json)",
+      "Read(.claude/settings.local.json)",
+      "Edit(.claude/settings.local.json)",
+      "Read(.gemini/settings.local.json)",
+      "Edit(.gemini/settings.local.json)",
+      "Read(~/.ssh/**)",
+      "Edit(~/.ssh/**)",
+      "Read(~/.aws/**)",
+      "Edit(~/.aws/**)",
+      "Read(~/.gnupg/**)",
+      "Edit(~/.gnupg/**)",
+      "Edit(~/AppData/Local/reifu/**)",
+      "Edit(C:/Windows/**)",
+      "Edit(C:/Program Files/**)",
+      "Edit(C:/Program Files (x86)/**)"
+    ]
+  }
+}
