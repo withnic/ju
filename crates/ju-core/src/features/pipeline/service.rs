@@ -139,6 +139,24 @@ pub fn strip_trailing_period(text: &str) -> String {
     text.trim().trim_end_matches('。').trim().to_string()
 }
 
+fn expand_bilingual_template(template: &str, ja: &str, en: &str) -> String {
+    let mut out = String::with_capacity(template.len() + ja.len() + en.len());
+    let mut rest = template;
+    while !rest.is_empty() {
+        if let Some(after_ja) = rest.strip_prefix("{ja}") {
+            out.push_str(ja);
+            rest = after_ja;
+        } else if let Some(after_en) = rest.strip_prefix("{en}") {
+            out.push_str(en);
+            rest = after_en;
+        } else if let Some(ch) = rest.chars().next() {
+            out.push(ch);
+            rest = &rest[ch.len_utf8()..];
+        }
+    }
+    out
+}
+
 /// Formats Japanese and/or English text according to [`LanguageOutputMode`].
 pub fn format_language_output(
     mode: &LanguageOutputMode,
@@ -149,11 +167,11 @@ pub fn format_language_output(
     match mode {
         LanguageOutputMode::JapaneseOnly => ja.trim().to_string(),
         LanguageOutputMode::EnglishTranslationOnly => en.unwrap_or("").trim().to_string(),
-        LanguageOutputMode::BilingualJaEn => template
-            .replace("{ja}", ja.trim())
-            .replace("{en}", en.unwrap_or("").trim())
-            .trim()
-            .to_string(),
+        LanguageOutputMode::BilingualJaEn => {
+            expand_bilingual_template(template, ja.trim(), en.unwrap_or("").trim())
+                .trim()
+                .to_string()
+        }
     }
 }
 
@@ -391,5 +409,50 @@ terms:
         );
         assert_eq!(en_only.skip_reason, None);
         assert_eq!(en_only.final_text, "Hello world.");
+    }
+
+    #[test]
+    fn format_language_output_does_not_rescan_placeholders_in_substituted_text() {
+        let ja_with_en_placeholder = "テンプレートの {en} を確認してください";
+        let en_text = "Please check the placeholder";
+        assert_eq!(
+            format_language_output(
+                &LanguageOutputMode::BilingualJaEn,
+                ja_with_en_placeholder,
+                Some(en_text),
+                "{ja} / {en}",
+            ),
+            "テンプレートの {en} を確認してください / Please check the placeholder"
+        );
+        assert_eq!(
+            format_language_output(
+                &LanguageOutputMode::BilingualJaEn,
+                ja_with_en_placeholder,
+                Some(en_text),
+                "{en} / {ja}",
+            ),
+            "Please check the placeholder / テンプレートの {en} を確認してください"
+        );
+
+        let ja_text = "日本語テキスト";
+        let en_with_ja_placeholder = "Keep literal {ja} token";
+        assert_eq!(
+            format_language_output(
+                &LanguageOutputMode::BilingualJaEn,
+                ja_text,
+                Some(en_with_ja_placeholder),
+                "{ja} / {en}",
+            ),
+            "日本語テキスト / Keep literal {ja} token"
+        );
+        assert_eq!(
+            format_language_output(
+                &LanguageOutputMode::BilingualJaEn,
+                ja_text,
+                Some(en_with_ja_placeholder),
+                "{en} / {ja}",
+            ),
+            "Keep literal {ja} token / 日本語テキスト"
+        );
     }
 }

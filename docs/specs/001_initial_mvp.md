@@ -8,16 +8,16 @@
 
 ## Phase 1: Core 基盤・縦割り純粋ロジック・依存境界検査
 
-- [ ] Cargo workspace（`Cargo.toml`：`crates/ju-core`, `src-tauri`）と `ui/` の最小骨格が構築され、`cargo check --workspace` が通ること（`src-tauri` の `tauri` 依存は Phase 4 で追加）
-- [ ] `crates/ju-core/clippy.toml` に完全修飾パスで禁止対象を定義し、`lib.rs` の `#![deny(clippy::disallowed_methods, clippy::disallowed_types, clippy::disallowed_macros)]` により `std::fs`, `std::process::Command`, `std::net`, `std::io::stdout`, `std::time::SystemTime::now`, `std::thread::sleep`, `println!` 等の利用が `cargo clippy --all-targets` でエラー化されること
-- [ ] `AppConfig`（`#[serde(default)]`、`startup_enabled` / `default_output_destination` 含む）、`ModeBehavior`, `VoiceGlossary`（`alias = "hex_modes"` 互換）, `GlossaryTerm`, `AliasModeTarget`, `AudioMetadata`, `EndpointPayload`, `TranscriptionRecord` が定義されていること
-- [ ] `voice-glossary.yaml` のパース、アクティブアプリ名から `app_modes` の決定的モード解決、未一致時の既定挙動フォールバック、および不正 YAML 時のエラー返却が動作すること
-- [ ] 辞書置換で単一パス最長一致により二重置換を防ぎつつ、`alias_modes` の `global` / 一致モード適用・`[]` 除外・`context_only: true` かつ対象モード未記載時の非置換が動作すること
-- [ ] フィラー語除外フィルタで文頭・文中・単独発話のフィラーが除外され、除外後空文字（または空白のみ）の場合に出力スキップ判定できること
-- [ ] モード別の出力形式（`JapaneseOnly`, `EnglishTranslationOnly`, `BilingualJaEn` テンプレート展開、末尾句点 `。` 除去、前後空白トリム）および `disabled: true` モードのスキップ判定が正しく動作すること
-- [ ] 16kHz モノラル PCM から `duration_ms`, `rms_db`, `normalized_volume` (`0.0..=1.0`), `estimated_emotion` の算出および無音・最小発話時間未満スキップ・`NaN`/`Inf` ガードが動作すること
-- [ ] `wsl_terminal_processes` と `msrdc.exe` / macOS / `paste_shortcut_override` に応じたペーストショートカット解決および `EndpointPayload` 生成が動作すること
-- [ ] URL（`url` クレートによる偽装ホスト `http://127.0.0.1.evil.com` や userinfo 付き URL、`file://` 等の拒否）・数値境界・空ホットキー・空/重複 `mode_name`・パス（NUL バイト・`..` 遡上拒否）のバリデーションが単体テストで検証されていること
+- [x] Cargo workspace（`Cargo.toml`：`crates/ju-core`, `src-tauri`）と `ui/` の最小骨格が構築され、`cargo check --workspace` が通ること（`src-tauri` の `tauri` 依存は Phase 4 で追加）
+- [x] `crates/ju-core/clippy.toml` に完全修飾パスで禁止対象を定義し、`lib.rs` の `#![deny(clippy::disallowed_methods, clippy::disallowed_types, clippy::disallowed_macros)]` により `std::fs`, `std::process::Command`, `std::net`, `std::io::stdout`, `std::time::SystemTime::now`, `std::thread::sleep`, `println!` 等の利用が `cargo clippy --all-targets` でエラー化されること
+- [x] `AppConfig`（`#[serde(default)]`、`startup_enabled` / `default_output_destination` 含む）、`ModeBehavior`, `VoiceGlossary`（`alias = "hex_modes"` 互換）, `GlossaryTerm`, `AliasModeTarget`, `AudioMetadata`, `EndpointPayload`, `TranscriptionRecord` が定義されていること
+- [x] `voice-glossary.yaml` のパース、アクティブアプリ名から `app_modes` の決定的モード解決、未一致時の既定挙動フォールバック、および不正 YAML 時のエラー返却が動作すること
+- [x] 辞書置換で単一パス最長一致により二重置換を防ぎつつ、`alias_modes` の `global` / 一致モード適用・`[]` 除外・`context_only: true` かつ対象モード未記載時の非置換が動作すること
+- [x] フィラー語除外フィルタで文頭・文中・単独発話のフィラーが除外され、除外後空文字（または空白のみ）の場合に出力スキップ判定できること
+- [x] モード別の出力形式（`JapaneseOnly`, `EnglishTranslationOnly`, `BilingualJaEn` テンプレート展開、末尾句点 `。` 除去、前後空白トリム）および `disabled: true` モードのスキップ判定が正しく動作すること
+- [x] 16kHz モノラル PCM から `duration_ms`, `rms_db`, `normalized_volume` (`0.0..=1.0`), `estimated_emotion` の算出および無音・最小発話時間未満スキップ・`NaN`/`Inf` ガードが動作すること
+- [x] `wsl_terminal_processes` と `msrdc.exe` / macOS / `paste_shortcut_override` に応じたペーストショートカット解決および `EndpointPayload` 生成が動作すること
+- [x] URL（`url` クレートによる偽装ホスト `http://127.0.0.1.evil.com` や userinfo 付き URL、`file://` 等の拒否）・数値境界・空ホットキー・空/重複 `mode_name`・パス（NUL バイト・`..` 遡上拒否）のバリデーションが単体テストで検証されていること
 
 ## Phase 2: Infra 永続化・音声録音・Whisper GGUF 推論
 

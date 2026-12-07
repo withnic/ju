@@ -11,16 +11,33 @@ pub const SILENCE_RMS_MIN: f32 = 0.0;
 pub const SILENCE_RMS_MAX: f32 = 1.0;
 pub const CLIPBOARD_RESTORE_DELAY_MAX_MS: u64 = 5_000;
 
+fn strip_windows_drive_prefix(segment: &str) -> &str {
+    let bytes = segment.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        &segment[2..]
+    } else {
+        segment
+    }
+}
+
 /// Performs lexical safety validation on a user-supplied file path.
 ///
-/// Rejects NUL bytes and `..` path traversal segments across `/` and `\` separators.
+/// Rejects NUL bytes and `..` path traversal segments across `/` and `\` separators,
+/// including Windows drive-relative paths such as `C:..\...`.
 pub fn validate_path_lexical(path: &str, field_name: &str) -> JuResult<()> {
     if path.contains('\0') {
         return Err(JuError::ValidationError(format!(
             "{field_name} must not contain NUL bytes"
         )));
     }
-    if path.split(['/', '\\']).any(|segment| segment == "..") {
+    if path.split(['/', '\\']).enumerate().any(|(idx, segment)| {
+        let normalized = if idx == 0 {
+            strip_windows_drive_prefix(segment)
+        } else {
+            segment
+        };
+        normalized == ".."
+    }) {
         return Err(JuError::ValidationError(format!(
             "{field_name} must not contain '..' path traversal segments"
         )));
@@ -247,6 +264,18 @@ mod tests {
             Err(JuError::ValidationError(_))
         ));
 
+        config.silence_rms_threshold = f32::NEG_INFINITY;
+        assert!(matches!(
+            validate_config(&config),
+            Err(JuError::ValidationError(_))
+        ));
+
+        config.silence_rms_threshold = -0.01;
+        assert!(matches!(
+            validate_config(&config),
+            Err(JuError::ValidationError(_))
+        ));
+
         config.silence_rms_threshold = 1.1;
         assert!(matches!(
             validate_config(&config),
@@ -316,6 +345,24 @@ mod tests {
             Err(JuError::ValidationError(_))
         ));
 
+        config.model_path = r"C:..\secret.gguf".to_string();
+        assert!(matches!(
+            validate_config(&config),
+            Err(JuError::ValidationError(_))
+        ));
+
+        config.model_path = "c:../secret.gguf".to_string();
+        assert!(matches!(
+            validate_config(&config),
+            Err(JuError::ValidationError(_))
+        ));
+
+        config.model_path = "C:..".to_string();
+        assert!(matches!(
+            validate_config(&config),
+            Err(JuError::ValidationError(_))
+        ));
+
         config.model_path = "models/custom.gguf".to_string();
         config.glossary_path = "glossary\0.yaml".to_string();
         assert!(matches!(
@@ -348,6 +395,75 @@ mod tests {
 
         // External domains permitted only when allow_external_endpoints is true
         assert!(validate_endpoint_url("https://api.example.com/hook", true).is_ok());
+    }
+
+    #[test]
+    fn validate_config_rejects_invalid_default_and_mode_endpoint_urls() {
+        let userinfo_ip_url = concat!("http://example_user:", "example_pass@127.0.0.1:8080/hook");
+
+        // default_endpoint_url rejections
+        for invalid_url in [
+            "https://api.example.com/hook",
+            "file:///etc/passwd",
+            userinfo_ip_url,
+        ] {
+            let config = AppConfig {
+                default_endpoint_url: Some(invalid_url.to_string()),
+                allow_external_endpoints: false,
+                ..AppConfig::default()
+            };
+            assert!(
+                matches!(validate_config(&config), Err(JuError::ValidationError(_))),
+                "expected default_endpoint_url '{invalid_url}' to be rejected"
+            );
+        }
+
+        // mode_behaviors[].endpoint_url rejections
+        for invalid_url in [
+            "https://api.example.com/hook",
+            "file:///etc/passwd",
+            userinfo_ip_url,
+        ] {
+            let config = AppConfig {
+                allow_external_endpoints: false,
+                mode_behaviors: vec![ModeBehavior {
+                    mode_name: "カスタム".to_string(),
+                    endpoint_url: Some(invalid_url.to_string()),
+                    ..ModeBehavior::default()
+                }],
+                ..AppConfig::default()
+            };
+            assert!(
+                matches!(validate_config(&config), Err(JuError::ValidationError(_))),
+                "expected mode endpoint_url '{invalid_url}' to be rejected"
+            );
+        }
+
+        // Loopback accepted when allow_external_endpoints is false
+        let loopback_config = AppConfig {
+            default_endpoint_url: Some("http://127.0.0.1:8080/hook".to_string()),
+            allow_external_endpoints: false,
+            mode_behaviors: vec![ModeBehavior {
+                mode_name: "カスタム".to_string(),
+                endpoint_url: Some("http://localhost:3000/events".to_string()),
+                ..ModeBehavior::default()
+            }],
+            ..AppConfig::default()
+        };
+        assert!(validate_config(&loopback_config).is_ok());
+
+        // External accepted when allow_external_endpoints is true
+        let external_config = AppConfig {
+            default_endpoint_url: Some("https://api.example.com/default".to_string()),
+            allow_external_endpoints: true,
+            mode_behaviors: vec![ModeBehavior {
+                mode_name: "カスタム".to_string(),
+                endpoint_url: Some("https://api.example.com/mode".to_string()),
+                ..ModeBehavior::default()
+            }],
+            ..AppConfig::default()
+        };
+        assert!(validate_config(&external_config).is_ok());
     }
 
     #[test]
