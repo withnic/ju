@@ -1,9 +1,53 @@
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use ju_core::shared::error::{JuError, JuResult};
 
 use crate::infra::storage::validate_existing_file_path;
+
+/// Normalizes a canonical filesystem path into a native path string acceptable by C/C++ `fopen`.
+///
+/// On Windows, `std::fs::canonicalize` produces `\\?\C:\...` verbatim prefixes, which some C/C++
+/// loaders fail to open; stripping `\\?\` (and converting `\\?\UNC\...` to `\\...`) avoids that.
+#[cfg_attr(not(feature = "real-whisper"), allow(dead_code))]
+pub(crate) fn normalize_native_path(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(unc_rest) = raw.strip_prefix(r"\\?\UNC\") {
+            return format!(r"\\{unc_rest}");
+        }
+        if let Some(drive_rest) = raw.strip_prefix(r"\\?\") {
+            return drive_rest.to_string();
+        }
+    }
+    raw.into_owned()
+}
+
+/// Checks the first bytes of a model file so GGUF v3 files produce a clear, actionable error
+/// instead of a generic `whisper.cpp` context creation failure.
+#[cfg_attr(not(feature = "real-whisper"), allow(dead_code))]
+pub(crate) fn inspect_model_header(path: &Path) -> JuResult<()> {
+    let mut file = std::fs::File::open(path).map_err(|err| {
+        JuError::InferenceError(format!("failed to open Whisper model file: {err}"))
+    })?;
+    let mut magic = [0u8; 4];
+    let read_bytes = file.read(&mut magic).map_err(|err| {
+        JuError::InferenceError(format!("failed to read Whisper model header: {err}"))
+    })?;
+    if read_bytes < 4 {
+        return Err(JuError::InferenceError(
+            "Whisper model file is too small or empty".to_string(),
+        ));
+    }
+    if &magic == b"GGUF" {
+        return Err(JuError::InferenceError(
+            "selected file is GGUF v3 format, which whisper.cpp does not support directly; please select the GGML .bin model (e.g. ggml-model.bin)".to_string(),
+        ));
+    }
+    Ok(())
+}
 
 /// Execution backend selected by a [`WhisperEngine`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -157,10 +201,9 @@ impl WhisperEngine for WhisperRsEngine {
 
         #[cfg(feature = "real-whisper")]
         {
-            let canonical_str = canonical.to_str().ok_or_else(|| {
-                JuError::ValidationError("model_path contains invalid UTF-8".to_string())
-            })?;
-            let (ctx, backend) = Self::load_context_with_fallback(canonical_str)?;
+            inspect_model_header(&canonical)?;
+            let native_path = normalize_native_path(&canonical);
+            let (ctx, backend) = Self::load_context_with_fallback(&native_path)?;
             self.context = Some(ctx);
             self.loaded_path = Some(canonical);
             self.backend = Some(backend);
@@ -235,16 +278,18 @@ impl WhisperEngine for WhisperRsEngine {
                 JuError::InferenceError(format!("Whisper inference failed: {err}"))
             })?;
 
-            let num_segments = state.full_n_segments().map_err(|err| {
-                JuError::InferenceError(format!("failed to read Whisper segment count: {err}"))
-            })?;
+            let num_segments = state.full_n_segments();
 
             let mut text = String::new();
             for idx in 0..num_segments {
-                let seg = state.full_get_segment_text(idx).map_err(|err| {
-                    JuError::InferenceError(format!("failed to read Whisper segment {idx}: {err}"))
-                })?;
-                text.push_str(&seg);
+                if let Some(seg) = state.get_segment(idx) {
+                    let seg_text = seg.to_str_lossy().map_err(|err| {
+                        JuError::InferenceError(format!(
+                            "failed to read Whisper segment {idx}: {err}"
+                        ))
+                    })?;
+                    text.push_str(&seg_text);
+                }
             }
 
             Ok(TranscriptionOutput {
@@ -370,5 +415,45 @@ impl WhisperEngine for MockWhisperEngine {
             text,
             backend: ComputeBackend::Mock,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::{inspect_model_header, normalize_native_path};
+
+    #[test]
+    fn inspect_model_header_rejects_gguf_v3_with_clear_message_and_accepts_ggml() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        let gguf_path = dir.path().join("model.gguf");
+        std::fs::write(&gguf_path, b"GGUF\x03\x00\x00\x00").expect("write gguf header");
+        let err = inspect_model_header(&gguf_path).expect_err("GGUF v3 should be rejected");
+        assert!(err.to_string().contains("GGML .bin"));
+
+        let ggml_path = dir.path().join("ggml-model.bin");
+        std::fs::write(&ggml_path, b"lmgg\x01\x00\x00\x00").expect("write ggml header");
+        inspect_model_header(&ggml_path).expect("GGML header should be accepted");
+    }
+
+    #[test]
+    fn normalize_native_path_strips_windows_verbatim_prefix() {
+        #[cfg(target_os = "windows")]
+        {
+            assert_eq!(
+                normalize_native_path(Path::new(r"\\?\C:\models\ggml-model.bin")),
+                r"C:\models\ggml-model.bin"
+            );
+            assert_eq!(
+                normalize_native_path(Path::new(r"\\?\UNC\server\share\ggml-model.bin")),
+                r"\\server\share\ggml-model.bin"
+            );
+        }
+        assert_eq!(
+            normalize_native_path(Path::new("/tmp/ggml-model.bin")),
+            "/tmp/ggml-model.bin"
+        );
     }
 }

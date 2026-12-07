@@ -243,9 +243,7 @@ impl Orchestrator {
         };
         match res {
             Ok(backend) => {
-                if matches!(self.state(), AppState::Error { .. }) {
-                    self.set_state(AppState::Idle);
-                }
+                self.clear_error();
                 Ok(backend)
             }
             Err(err) => {
@@ -266,9 +264,7 @@ impl Orchestrator {
         };
         match res {
             Ok(backend) => {
-                if matches!(self.state(), AppState::Error { .. }) {
-                    self.set_state(AppState::Idle);
-                }
+                self.clear_error();
                 Ok(backend)
             }
             Err(err) => {
@@ -428,6 +424,11 @@ impl Orchestrator {
                     started_at_ms,
                 })
             }
+        }
+
+        match self.last_error.lock() {
+            Ok(mut guard) => *guard = None,
+            Err(poisoned) => *poisoned.into_inner() = None,
         }
 
         self.set_state(AppState::Recording {

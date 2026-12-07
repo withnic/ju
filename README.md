@@ -1,0 +1,112 @@
+![ju — Local Voice Input & Audio Analysis Platform](docs/assets/banner.png)
+
+# ju（術）
+
+**ju（術）** は、ローカルのカスタム Whisper モデル（GGUF 形式）を読み込み、高精度な音声文字起こし・フィラー除去・日英翻訳/同時出力・音響メタデータ（RMS / dB / 推定感情ラベル）の解析を行い、アクティブウィンドウへの自動ペーストやローカル HTTP エンドポイントへ柔軟に出力できる、完全ローカル動作の常駐音声入力・音声解析プラットフォームです。
+
+- 外部クラウド音声認識 API への音声送信なし（完全ローカル動作）
+- UI・アイコン内蔵のシングルバイナリ常駐アプリ（タスクトレイ＋非フォーカス最前面の状態バッジ）
+- Toranomaki 辞書（`voice-glossary.yaml`）の直読み＆ホットリロードに対応
+
+---
+
+## クイックスタート（Quick Start）
+
+Windows では、用途に合わせて **2 種類のワンクリックビルド** を用意しています。どちらもリポジトリ直下の `.bat` ファイルを **ダブルクリック** するだけで実行できます。
+
+### 1. インストール不要の単体バイナリ（全部入り）を作って使う
+
+UI・アイコンをすべて内蔵した **インストール不要の単体 `.exe`** を作成します。USB メモリや任意のフォルダに置いてそのまま起動できます。
+
+1. `build-windows-portable.bat` をダブルクリックします。
+2. ビルド完了後、`dist\ju.exe` が生成されます。
+3. `dist\ju.exe` をダブルクリックして起動します（タスクトレイに常駐し、画面端に状態バッジが表示されます）。
+
+> PowerShell から直接ビルドする場合:
+> ```powershell
+> powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-windows.ps1 -Target portable
+> ```
+
+### 2. Windows インストーラーを作ってインストールする
+
+スタートメニュー登録やアンインストーラー付きの **Windows NSIS インストーラー（`.exe`）** を作成します。
+
+1. `build-windows-installer.bat` をダブルクリックします。
+   - 環境内の `cargo-tauri` または `npx @tauri-apps/cli@2` を自動検出して NSIS インストーラーを生成します。
+2. ビルド完了後、`dist\ju_0.1.0_x64-setup.exe`（環境・バージョンに応じたセットアップ `.exe`）が生成されます。
+3. 生成されたインストーラーをダブルクリックしてインストールします。
+
+> PowerShell から直接ビルドする場合:
+> ```powershell
+> powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-windows.ps1 -Target installer
+> ```
+
+### 3. 初回セットアップ（3 ステップ）
+
+1. **モデルとマイクを指定**: トレイアイコン（右クリック →「設定を開く」、または左クリック）から設定画面を開き、「参照…」ボタンから GGUF モデルファイル（例: `C:\Users\me\models\whisper.gguf`）と入力マイクを選択して保存します。
+2. **辞書・出力先を設定（任意）**: `voice-glossary.yaml` も「参照…」ボタンから選択できます。必要に応じて除外したいフィラー語、出力先（アクティブウィンドウへ貼り付け / HTTP エンドポイント / 両方）を設定します。
+3. **音声入力を開始**: 既定ホットキー **`Alt+Space`**（長押し `Hold` モード）を押しながら話し、キーを離すと認識結果がアクティブウィンドウへ自動入力されます。
+   - WSL ターミナルを検出すると自動で `Ctrl+Shift+V` に切り替わり、貼り付け後は既定 `150ms` でクリップボードを自動復元します。
+
+---
+
+## 主な機能
+
+- **ローカル GGUF Whisper 推論**: `whisper-rs` によりメモリ/VRAM にモデルを常駐。CUDA / Metal / CPU を自動切替し、手動再読込にも対応。
+- **フィラー除去 & Toranomaki 辞書連携**: 編集可能なフィラー語除外、`voice-glossary.yaml`（`terms` / `alias_modes` / `app_modes`）の直読みと監視ホットリロード、モード別 `initial_prompt` / 末尾句点除去。
+- **日英翻訳 & 同時出力**: 日本語のみ / 英語翻訳のみ / 日英同時出力（`{ja}\n{en}` テンプレート可）をモード単位で切り替え。
+- **音響メタデータ解析 & 無音ガード**: 最小発話時間（既定 `250ms`）・無音 RMS 閾値による無音幻覚防止、RMS / dB / 正規化音量（`0.0〜1.0`）・推定感情ラベルを算出。
+- **柔軟な出力ルーティング**: Windows プロセス名取得＆ WSL ターミナル自動判定（`Ctrl+Shift+V`）、非破壊クリップボード遅延復元、ローカル HTTP エンドポイントへの非同期 JSON POST（既定ループバック制限・リダイレクト非追従）。
+- **履歴 & 診断ログ**: 直近 20 件の実行履歴表示・ワンクリックコピー、エラー通知とマスク済み診断情報のコピー。
+
+---
+
+## Whisper 実推論 / CUDA 有効化ビルド
+
+`build-windows-portable.bat` および `build-windows-installer.bat` は、既定で **Whisper 実推論を自動有効化** します。
+
+- 環境内に CUDA Toolkit（`nvcc`）がある場合は **`cuda`**（NVIDIA GPU 推論＋利用不可時 CPU フォールバック）を自動選択
+- CUDA Toolkit がない場合は **`real-whisper`**（CPU 実推論）を自動選択
+
+明示的に別の構成を指定したい場合は、`.bat` 実行前に `JU_FEATURES` 環境変数を設定するか、`scripts\build-windows.ps1` に `-Features` を渡してください。
+
+| Feature | 内容 |
+| :--- | :--- |
+| （自動既定） | `nvcc` 検出時は `cuda`、未検出時は `real-whisper` を自動選択 |
+| `real-whisper` | `whisper-rs` による実 GGUF 推論（CPU のみ・CUDA ランタイム DLL 不要の単体配布向け） |
+| `cuda` | `real-whisper` + NVIDIA CUDA GPU 推論（利用不可時は CPU フォールバック） |
+| `metal` | macOS Metal GPU 推論を有効化 |
+| `none` | ネイティブ C++/CUDA 依存なしの UI・設定・パイプライン動作確認用スタブビルド |
+
+```powershell
+# 例: CPU のみの自己完結型単体バイナリをビルド（CUDA DLL なし）
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-windows.ps1 -Target portable -Features real-whisper
+
+# 例: CUDA 有効のインストーラーをビルド
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-windows.ps1 -Target installer -Features cuda
+
+# 例: スタブビルド（ネイティブツールチェイン不要）
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-windows.ps1 -Target portable -Features none
+```
+
+---
+
+## システム要件
+
+- **実行環境**:
+  - Windows 11（64-bit / WebView2 ランタイム標準搭載）または macOS
+- **ソースからビルドする場合**:
+  - Rust ツールチェイン（`rustc` 1.82+ / `cargo`）
+  - インストーラー作成時: `cargo-tauri`（`cargo install tauri-cli --version "^2"`）または Node.js（`npx @tauri-apps/cli@2`）
+  - `real-whisper` / `cuda` 有効時: CMake、LLVM/libclang（`LIBCLANG_PATH`）、Visual Studio Build Tools（`cl.exe`）、および（`cuda` の場合）NVIDIA CUDA Toolkit
+
+---
+
+## 開発・検証コマンド
+
+```powershell
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+cargo build --release
+```

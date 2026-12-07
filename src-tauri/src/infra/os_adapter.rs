@@ -595,6 +595,117 @@ impl HotkeyTriggerAdapter {
     }
 }
 
+/// Single modifier key usable as a standalone global hotkey on Windows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModifierOnlyHotkey {
+    Ctrl,
+    LeftCtrl,
+    RightCtrl,
+    Alt,
+    LeftAlt,
+    RightAlt,
+    Shift,
+    LeftShift,
+    RightShift,
+}
+
+impl ModifierOnlyHotkey {
+    #[cfg(target_os = "windows")]
+    fn from_u8(val: u8) -> Option<Self> {
+        match val {
+            1 => Some(Self::Ctrl),
+            2 => Some(Self::LeftCtrl),
+            3 => Some(Self::RightCtrl),
+            4 => Some(Self::Alt),
+            5 => Some(Self::LeftAlt),
+            6 => Some(Self::RightAlt),
+            7 => Some(Self::Shift),
+            8 => Some(Self::LeftShift),
+            9 => Some(Self::RightShift),
+            _ => None,
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    fn to_u8(self) -> u8 {
+        match self {
+            Self::Ctrl => 1,
+            Self::LeftCtrl => 2,
+            Self::RightCtrl => 3,
+            Self::Alt => 4,
+            Self::LeftAlt => 5,
+            Self::RightAlt => 6,
+            Self::Shift => 7,
+            Self::LeftShift => 8,
+            Self::RightShift => 9,
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    fn match_vk_slot(self, vk_code: u32) -> Option<u8> {
+        // Bit 0b01 for left key, 0b10 for right key.
+        match (self, vk_code) {
+            (Self::Ctrl, 0xA2) | (Self::LeftCtrl, 0xA2) => Some(0b01),
+            (Self::Ctrl, 0xA3) | (Self::RightCtrl, 0xA3) => Some(0b10),
+            (Self::Alt, 0xA4) | (Self::LeftAlt, 0xA4) => Some(0b01),
+            (Self::Alt, 0xA5) | (Self::RightAlt, 0xA5) => Some(0b10),
+            (Self::Shift, 0xA0) | (Self::LeftShift, 0xA0) => Some(0b01),
+            (Self::Shift, 0xA1) | (Self::RightShift, 0xA1) => Some(0b10),
+            _ => None,
+        }
+    }
+}
+
+/// Parsed global hotkey specification: either a standard `global-hotkey` chord
+/// or a standalone modifier key (Windows).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ParsedHotkey {
+    Standard(HotKey),
+    ModifierOnly(ModifierOnlyHotkey),
+}
+
+/// Parses a standalone modifier hotkey name (e.g. `"Ctrl"`, `"RightCtrl"`, `"Alt"`, `"Shift"`).
+pub fn parse_modifier_only_hotkey(spec: &str) -> Option<ModifierOnlyHotkey> {
+    match spec.trim().to_ascii_lowercase().as_str() {
+        "ctrl" | "control" => Some(ModifierOnlyHotkey::Ctrl),
+        "leftctrl" | "lctrl" | "controlleft" => Some(ModifierOnlyHotkey::LeftCtrl),
+        "rightctrl" | "rctrl" | "controlright" => Some(ModifierOnlyHotkey::RightCtrl),
+        "alt" => Some(ModifierOnlyHotkey::Alt),
+        "leftalt" | "lalt" | "altleft" => Some(ModifierOnlyHotkey::LeftAlt),
+        "rightalt" | "ralt" | "altright" => Some(ModifierOnlyHotkey::RightAlt),
+        "shift" => Some(ModifierOnlyHotkey::Shift),
+        "leftshift" | "lshift" | "shiftleft" => Some(ModifierOnlyHotkey::LeftShift),
+        "rightshift" | "rshift" | "shiftright" => Some(ModifierOnlyHotkey::RightShift),
+        _ => None,
+    }
+}
+
+/// Parses either a standard hotkey chord (`"Alt+Space"`) or a modifier-only hotkey (`"Ctrl"`).
+pub fn parse_hotkey_binding(spec: &str) -> JuResult<ParsedHotkey> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return Err(JuError::ValidationError(
+            "hotkey specification must not be empty".to_string(),
+        ));
+    }
+
+    if let Some(modifier) = parse_modifier_only_hotkey(trimmed) {
+        #[cfg(target_os = "windows")]
+        {
+            return Ok(ParsedHotkey::ModifierOnly(modifier));
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = modifier;
+            return Err(JuError::ValidationError(
+                "modifier-only hotkeys (e.g. Ctrl) are currently supported on Windows; please use a key combination".to_string(),
+            ));
+        }
+    }
+
+    parse_hotkey_spec(trimmed).map(ParsedHotkey::Standard)
+}
+
 /// Parses a human-readable hotkey specification (e.g. `"Alt+Space"`, `"Ctrl+Alt+J"`).
 pub fn parse_hotkey_spec(spec: &str) -> JuResult<HotKey> {
     let trimmed = spec.trim();
@@ -616,10 +727,202 @@ pub fn from_global_hotkey_state(state: HotKeyState) -> HotkeyKeyEvent {
     }
 }
 
-/// Manages registration of a single active global hotkey via `global-hotkey`.
+#[cfg(target_os = "windows")]
+mod win_modifier_hook {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    use std::sync::{mpsc, Arc, Mutex, OnceLock};
+
+    use ju_core::shared::error::{JuError, JuResult};
+    use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+    use windows::Win32::System::Threading::GetCurrentThreadId;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CallNextHookEx, DispatchMessageW, GetMessageW, PostThreadMessageW, SetWindowsHookExW,
+        TranslateMessage, UnhookWindowsHookEx, KBDLLHOOKSTRUCT, MSG, WH_KEYBOARD_LL, WM_KEYDOWN,
+        WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    };
+
+    use super::{HotkeyKeyEvent, ModifierOnlyHotkey};
+
+    type ModifierCallback = Arc<dyn Fn(HotkeyKeyEvent) + Send + Sync>;
+
+    static ACTIVE_MODIFIER: AtomicU8 = AtomicU8::new(0);
+    static PRESSED_MASK: AtomicU8 = AtomicU8::new(0);
+    static ACTIVE_CALLBACK: OnceLock<Mutex<Option<ModifierCallback>>> = OnceLock::new();
+
+    fn callback_slot() -> &'static Mutex<Option<ModifierCallback>> {
+        ACTIVE_CALLBACK.get_or_init(|| Mutex::new(None))
+    }
+
+    unsafe extern "system" fn low_level_keyboard_proc(
+        code: i32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        if code >= 0 {
+            if let Some(target) =
+                ModifierOnlyHotkey::from_u8(ACTIVE_MODIFIER.load(Ordering::Relaxed))
+            {
+                let msg = wparam.0 as u32;
+                let is_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
+                let is_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
+                if is_down || is_up {
+                    // SAFETY: When code >= 0 in WH_KEYBOARD_LL, Windows passes a valid KBDLLHOOKSTRUCT pointer in lparam.
+                    let info = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
+                    if let Some(slot_bit) = target.match_vk_slot(info.vkCode) {
+                        let prev_mask = if is_down {
+                            PRESSED_MASK.fetch_or(slot_bit, Ordering::SeqCst)
+                        } else {
+                            PRESSED_MASK.fetch_and(!slot_bit, Ordering::SeqCst)
+                        };
+                        let next_mask = if is_down {
+                            prev_mask | slot_bit
+                        } else {
+                            prev_mask & !slot_bit
+                        };
+
+                        let event = if prev_mask == 0 && next_mask != 0 {
+                            Some(HotkeyKeyEvent::Pressed)
+                        } else if prev_mask != 0 && next_mask == 0 {
+                            Some(HotkeyKeyEvent::Released)
+                        } else {
+                            None
+                        };
+
+                        if let Some(ev) = event {
+                            let cb = match callback_slot().lock() {
+                                Ok(guard) => guard.clone(),
+                                Err(poisoned) => poisoned.into_inner().clone(),
+                            };
+                            if let Some(callback) = cb {
+                                callback(ev);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // SAFETY: Always pass events along the hook chain without blocking normal OS/app shortcuts.
+        unsafe { CallNextHookEx(None, code, wparam, lparam) }
+    }
+
+    pub struct ModifierHookHandle {
+        thread_id: u32,
+        join: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl ModifierHookHandle {
+        pub fn start(target: ModifierOnlyHotkey, callback: ModifierCallback) -> JuResult<Self> {
+            ACTIVE_MODIFIER.store(target.to_u8(), Ordering::SeqCst);
+            PRESSED_MASK.store(0, Ordering::SeqCst);
+            match callback_slot().lock() {
+                Ok(mut guard) => *guard = Some(callback),
+                Err(poisoned) => *poisoned.into_inner() = Some(callback),
+            }
+
+            let (tx, rx) = mpsc::sync_channel::<JuResult<u32>>(1);
+            let join = std::thread::Builder::new()
+                .name("ju-modifier-hotkey".to_string())
+                .spawn(move || {
+                    // SAFETY: Installs a WH_KEYBOARD_LL hook on this dedicated message-pump thread and unhooks on exit.
+                    unsafe {
+                        let thread_id = GetCurrentThreadId();
+                        let hook = match SetWindowsHookExW(
+                            WH_KEYBOARD_LL,
+                            Some(low_level_keyboard_proc),
+                            None,
+                            0,
+                        ) {
+                            Ok(h) => h,
+                            Err(err) => {
+                                let _ = tx.send(Err(JuError::OutputError(format!(
+                                    "failed to install Windows modifier hotkey hook: {err}"
+                                ))));
+                                return;
+                            }
+                        };
+
+                        let _ = tx.send(Ok(thread_id));
+
+                        let mut msg = MSG::default();
+                        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                            let _ = TranslateMessage(&msg);
+                            DispatchMessageW(&msg);
+                        }
+
+                        let _ = UnhookWindowsHookEx(hook);
+                    }
+                })
+                .map_err(|err| {
+                    JuError::OutputError(format!("failed to spawn modifier hotkey thread: {err}"))
+                })?;
+
+            match rx.recv() {
+                Ok(Ok(thread_id)) => Ok(Self {
+                    thread_id,
+                    join: Some(join),
+                }),
+                Ok(Err(err)) => {
+                    ACTIVE_MODIFIER.store(0, Ordering::SeqCst);
+                    let _ = join.join();
+                    Err(err)
+                }
+                Err(_) => {
+                    ACTIVE_MODIFIER.store(0, Ordering::SeqCst);
+                    let _ = join.join();
+                    Err(JuError::OutputError(
+                        "modifier hotkey hook thread exited unexpectedly".to_string(),
+                    ))
+                }
+            }
+        }
+
+        pub fn stop(mut self) {
+            ACTIVE_MODIFIER.store(0, Ordering::SeqCst);
+            PRESSED_MASK.store(0, Ordering::SeqCst);
+            match callback_slot().lock() {
+                Ok(mut guard) => *guard = None,
+                Err(poisoned) => *poisoned.into_inner() = None,
+            }
+            // SAFETY: Sends WM_QUIT to our dedicated hook message loop thread so GetMessageW exits cleanly.
+            unsafe {
+                let _ = PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0));
+            }
+            if let Some(join) = self.join.take() {
+                let _ = join.join();
+            }
+        }
+    }
+
+    impl Drop for ModifierHookHandle {
+        fn drop(&mut self) {
+            ACTIVE_MODIFIER.store(0, Ordering::SeqCst);
+            PRESSED_MASK.store(0, Ordering::SeqCst);
+            match callback_slot().lock() {
+                Ok(mut guard) => *guard = None,
+                Err(poisoned) => *poisoned.into_inner() = None,
+            }
+            // SAFETY: Sends WM_QUIT if stop() wasn't already called.
+            unsafe {
+                let _ = PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0));
+            }
+            if let Some(join) = self.join.take() {
+                let _ = join.join();
+            }
+        }
+    }
+}
+
+/// Callback invoked when a modifier-only hotkey is pressed or released.
+pub type ModifierHotkeyCallback = Arc<dyn Fn(HotkeyKeyEvent) + Send + Sync>;
+
+/// Manages registration of a single active global hotkey via `global-hotkey`
+/// or a Windows low-level modifier hook when a single modifier key is configured.
 pub struct GlobalHotkeyRegistrar {
     manager: GlobalHotKeyManager,
     registered: Option<HotKey>,
+    modifier_callback: Option<ModifierHotkeyCallback>,
+    #[cfg(target_os = "windows")]
+    modifier_hook: Option<win_modifier_hook::ModifierHookHandle>,
 }
 
 impl GlobalHotkeyRegistrar {
@@ -631,18 +934,51 @@ impl GlobalHotkeyRegistrar {
         Ok(Self {
             manager,
             registered: None,
+            modifier_callback: None,
+            #[cfg(target_os = "windows")]
+            modifier_hook: None,
         })
+    }
+
+    /// Attaches a callback invoked for modifier-only hotkeys (e.g. `Ctrl`).
+    pub fn with_modifier_callback(mut self, callback: ModifierHotkeyCallback) -> Self {
+        self.modifier_callback = Some(callback);
+        self
     }
 
     /// Registers `spec` as the active global hotkey, unregistering any previous binding.
     pub fn register(&mut self, spec: &str) -> JuResult<u32> {
-        let hotkey = parse_hotkey_spec(spec)?;
+        let parsed = parse_hotkey_binding(spec)?;
         self.unregister()?;
-        self.manager.register(hotkey).map_err(|err| {
-            JuError::OutputError(format!("failed to register hotkey '{spec}': {err}"))
-        })?;
-        self.registered = Some(hotkey);
-        Ok(hotkey.id())
+        match parsed {
+            ParsedHotkey::Standard(hotkey) => {
+                self.manager.register(hotkey).map_err(|err| {
+                    JuError::OutputError(format!("failed to register hotkey '{spec}': {err}"))
+                })?;
+                self.registered = Some(hotkey);
+                Ok(hotkey.id())
+            }
+            ParsedHotkey::ModifierOnly(modifier) => {
+                #[cfg(target_os = "windows")]
+                {
+                    let callback = self.modifier_callback.clone().ok_or_else(|| {
+                        JuError::OutputError(
+                            "modifier-only hotkey requires a runtime event callback".to_string(),
+                        )
+                    })?;
+                    let handle = win_modifier_hook::ModifierHookHandle::start(modifier, callback)?;
+                    self.modifier_hook = Some(handle);
+                    Ok(0)
+                }
+                #[cfg(not(target_os = "windows"))]
+                {
+                    let _ = modifier;
+                    Err(JuError::ValidationError(
+                        "modifier-only hotkeys are only supported on Windows".to_string(),
+                    ))
+                }
+            }
+        }
     }
 
     /// Unregisters the currently bound global hotkey, if any.
@@ -651,6 +987,10 @@ impl GlobalHotkeyRegistrar {
             self.manager.unregister(prev).map_err(|err| {
                 JuError::OutputError(format!("failed to unregister previous hotkey: {err}"))
             })?;
+        }
+        #[cfg(target_os = "windows")]
+        if let Some(hook) = self.modifier_hook.take() {
+            hook.stop();
         }
         Ok(())
     }
@@ -817,5 +1157,45 @@ impl OsAdapter for MockOsAdapter {
             Err(poisoned) => poisoned.into_inner().push((enabled, formatted)),
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        parse_hotkey_binding, parse_modifier_only_hotkey, ModifierOnlyHotkey, ParsedHotkey,
+    };
+
+    #[test]
+    fn parses_modifier_only_and_standard_hotkey_bindings() {
+        assert_eq!(
+            parse_modifier_only_hotkey("Ctrl"),
+            Some(ModifierOnlyHotkey::Ctrl)
+        );
+        assert_eq!(
+            parse_modifier_only_hotkey("rctrl"),
+            Some(ModifierOnlyHotkey::RightCtrl)
+        );
+        assert_eq!(
+            parse_modifier_only_hotkey("Alt"),
+            Some(ModifierOnlyHotkey::Alt)
+        );
+        assert_eq!(
+            parse_modifier_only_hotkey("Shift"),
+            Some(ModifierOnlyHotkey::Shift)
+        );
+        assert_eq!(parse_modifier_only_hotkey("Alt+Space"), None);
+
+        #[cfg(target_os = "windows")]
+        assert_eq!(
+            parse_hotkey_binding("Ctrl").expect("Ctrl binding"),
+            ParsedHotkey::ModifierOnly(ModifierOnlyHotkey::Ctrl)
+        );
+        assert!(matches!(
+            parse_hotkey_binding("Alt+Space").expect("Alt+Space binding"),
+            ParsedHotkey::Standard(_)
+        ));
+        assert!(parse_hotkey_binding("").is_err());
+        assert!(parse_hotkey_binding("NotARealKey").is_err());
     }
 }

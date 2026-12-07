@@ -334,3 +334,14 @@ textarea {
   font-size: 12px;
   white-space: pre-wrap;
 }
+
+#hotkey-input[readonly] {
+  cursor: pointer;
+}
+
+#hotkey-input.hotkey-recording {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.25);
+  color: var(--accent);
+  font-weight: 600;
+}

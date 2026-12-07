@@ -22,7 +22,7 @@ use crate::infra::glossary_watcher::{
 use crate::infra::http_client::ReqwestEndpointClient;
 use crate::infra::orchestrator::{AppState, Orchestrator};
 use crate::infra::os_adapter::{
-    from_global_hotkey_state, parse_hotkey_spec, GlobalHotkeyRegistrar, NativeOsAdapter,
+    from_global_hotkey_state, parse_hotkey_binding, GlobalHotkeyRegistrar, NativeOsAdapter,
     TokioDelayScheduler,
 };
 use crate::infra::storage::AppStorage;
@@ -31,7 +31,8 @@ use crate::infra::SystemClock;
 use crate::presentation::badge::position_badge_window;
 use crate::presentation::commands::{
     emit_status_events, get_config, get_diagnostics, get_glossary_summary, get_history, get_status,
-    list_input_devices, reload_model, save_config, AppController, GlossaryReloader, HotkeyReloader,
+    list_input_devices, pick_glossary_file, pick_model_file, reload_model, save_config,
+    AppController, GlossaryReloader, HotkeyReloader,
 };
 use crate::presentation::{collect_env_home_dirs, mask_sensitive_text};
 
@@ -47,7 +48,7 @@ struct TauriHotkeyReloader {
 
 impl HotkeyReloader for TauriHotkeyReloader {
     fn register_hotkey(&self, spec: &str) -> JuResult<()> {
-        parse_hotkey_spec(spec)?;
+        parse_hotkey_binding(spec)?;
         let spec_owned = spec.to_string();
         let app = self.app.clone();
         let orchestrator = Arc::clone(&self.orchestrator);
@@ -57,7 +58,12 @@ impl HotkeyReloader for TauriHotkeyReloader {
                 let res = MAIN_HOTKEY_REGISTRAR.with(|slot| -> JuResult<()> {
                     let mut guard = slot.borrow_mut();
                     if guard.is_none() {
-                        *guard = Some(GlobalHotkeyRegistrar::new()?);
+                        let orch_for_hook = Arc::clone(&orchestrator);
+                        *guard = Some(GlobalHotkeyRegistrar::new()?.with_modifier_callback(
+                            Arc::new(move |ev| {
+                                let _ = orch_for_hook.handle_hotkey_event(ev);
+                            }),
+                        ));
                     }
                     if let Some(registrar) = guard.as_mut() {
                         registrar.register(&spec_owned)?;
@@ -224,7 +230,11 @@ pub fn run() -> JuResult<()> {
 
             let initial_hotkey_res = MAIN_HOTKEY_REGISTRAR.with(|slot| -> JuResult<()> {
                 let mut guard = slot.borrow_mut();
-                let mut registrar = GlobalHotkeyRegistrar::new()?;
+                let orch_for_hook = Arc::clone(&orchestrator);
+                let mut registrar =
+                    GlobalHotkeyRegistrar::new()?.with_modifier_callback(Arc::new(move |ev| {
+                        let _ = orch_for_hook.handle_hotkey_event(ev);
+                    }));
                 registrar.register(&config.hotkey)?;
                 *guard = Some(registrar);
                 Ok(())
@@ -283,6 +293,8 @@ pub fn run() -> JuResult<()> {
             get_config,
             save_config,
             reload_model,
+            pick_model_file,
+            pick_glossary_file,
             list_input_devices,
             get_glossary_summary,
             get_history,

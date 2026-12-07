@@ -57,12 +57,13 @@
         </div>
 
         <div class="card">
-          <h2>Whisper GGUF モデル</h2>
+          <h2>Whisper モデル (GGML .bin)</h2>
           <div class="form-grid">
             <label class="field">
-              <span>GGUF モデルファイルパス</span>
+              <span>Whisper モデルファイルパス</span>
               <div class="row">
-                <input id="model-path" type="text" placeholder="C:\models\custom-whisper.gguf" />
+                <input id="model-path" type="text" placeholder="C:\models\ggml-model.bin" />
+                <button id="browse-model-btn" type="button" class="btn">参照…</button>
                 <button id="reload-model-btn" type="button" class="btn btn--secondary">モデル再読込</button>
               </div>
             </label>
@@ -75,7 +76,10 @@
           <div class="form-grid">
             <label class="field">
               <span>辞書 YAML パス</span>
-              <input id="glossary-path" type="text" placeholder="C:\glossary\voice-glossary.yaml" />
+              <div class="row">
+                <input id="glossary-path" type="text" placeholder="C:\glossary\voice-glossary.yaml" />
+                <button id="browse-glossary-btn" type="button" class="btn">参照…</button>
+              </div>
             </label>
             <p id="glossary-summary-text" class="hint">辞書未読込</p>
             <ul id="glossary-modes-list" class="chip-list"></ul>
@@ -89,7 +93,12 @@
           <div class="form-grid two-col">
             <label class="field">
               <span>グローバルホットキー</span>
-              <input id="hotkey-input" type="text" placeholder="Alt+Space" />
+              <div class="row">
+                <input id="hotkey-input" type="text" readonly value="Alt+Space" placeholder="クリックしてキーを押す (例: Alt+Space)" />
+                <button id="record-hotkey-btn" type="button" class="btn">キーを記録</button>
+                <button id="reset-hotkey-btn" type="button" class="btn btn--secondary">既定</button>
+              </div>
+              <p id="hotkey-hint" class="hint">入力欄または「キーを記録」を押してから、登録したいキー（Ctrl / Alt / Shift 単体も可）を押してください（Esc でキャンセル）。</p>
             </label>
             <label class="field">
               <span>トリガー方式</span>
@@ -100,11 +109,11 @@
             </label>
             <label class="field">
               <span>最小発話時間 (ms: 50〜10000)</span>
-              <input id="min-duration-ms" type="number" min="50" max="10000" step="10" />
+              <input id="min-duration-ms" type="number" min="50" max="10000" step="10" value="250" />
             </label>
             <label class="field">
               <span>無音 RMS 閾値 (0.0〜1.0)</span>
-              <input id="silence-rms-threshold" type="number" min="0" max="1" step="0.001" />
+              <input id="silence-rms-threshold" type="number" min="0" max="1" step="0.001" value="0.01" />
             </label>
           </div>
         </div>
@@ -118,12 +127,12 @@
             </label>
             <div class="form-grid two-col">
               <label class="field checkbox-field">
-                <input id="restore-clipboard" type="checkbox" />
+                <input id="restore-clipboard" type="checkbox" checked />
                 <span>ペースト後にクリップボードを復元する</span>
               </label>
               <label class="field">
                 <span>クリップボード復元遅延 (ms: 0〜5000)</span>
-                <input id="clipboard-restore-delay-ms" type="number" min="0" max="5000" step="10" />
+                <input id="clipboard-restore-delay-ms" type="number" min="0" max="5000" step="10" value="150" />
               </label>
             </div>
             <label class="field">

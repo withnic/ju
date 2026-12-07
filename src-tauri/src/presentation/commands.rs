@@ -1,17 +1,17 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use ju_core::features::config::model::{AppConfig, TranscriptionRecord};
-use ju_core::features::config::service::validate_config;
+use ju_core::features::config::service::{validate_config, validate_path_lexical};
 use ju_core::features::glossary::model::VoiceGlossary;
 use ju_core::features::routing::model::TargetOs;
 use ju_core::shared::error::{JuError, JuResult};
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, State, WebviewWindow};
 
 use crate::infra::audio_capture::AudioDeviceInfo;
 use crate::infra::orchestrator::{AppState, Orchestrator};
-use crate::infra::os_adapter::parse_hotkey_spec;
+use crate::infra::os_adapter::parse_hotkey_binding;
 use crate::infra::whisper_engine::ComputeBackend;
 use crate::presentation::badge::{
     badge_view_model_from_state, BadgeViewModel, BADGE_STATE_EVENT, STATUS_UPDATED_EVENT,
@@ -114,7 +114,7 @@ impl AppController {
     /// Validates and persists `new_config`, syncing OS startup, hotkey, and glossary watchers.
     pub fn save_config(&self, new_config: AppConfig) -> JuResult<AppConfig> {
         validate_config(&new_config)?;
-        parse_hotkey_spec(&new_config.hotkey)?;
+        parse_hotkey_binding(&new_config.hotkey)?;
 
         let prev = self.orchestrator.config();
         let glossary_changed = new_config.glossary_path != prev.glossary_path;
@@ -167,6 +167,7 @@ impl AppController {
             }
         }
 
+        self.orchestrator.clear_error();
         Ok(new_config)
     }
 
@@ -406,4 +407,124 @@ pub fn get_diagnostics(controller: State<'_, Arc<AppController>>) -> String {
 #[tauri::command]
 pub fn get_status(controller: State<'_, Arc<AppController>>) -> AppStatus {
     controller.get_status()
+}
+
+fn resolve_dialog_start_dir(initial_path: Option<&str>) -> Option<PathBuf> {
+    let trimmed = initial_path?.trim();
+    if trimmed.is_empty() || validate_path_lexical(trimmed, "initial_path").is_err() {
+        return None;
+    }
+
+    let path = Path::new(trimmed);
+    if path.is_dir() {
+        return Some(path.to_path_buf());
+    }
+
+    path.parent()
+        .filter(|parent| parent.is_dir())
+        .map(Path::to_path_buf)
+}
+
+async fn pick_single_file(
+    window: WebviewWindow,
+    title: &str,
+    filter_name: &str,
+    extensions: &[&str],
+    initial_path: Option<String>,
+) -> Result<Option<String>, String> {
+    let mut dialog = rfd::AsyncFileDialog::new()
+        .set_title(title)
+        .add_filter(filter_name, extensions)
+        .add_filter("All Files", &["*"])
+        .set_parent(&window);
+
+    if let Some(start_dir) = resolve_dialog_start_dir(initial_path.as_deref()) {
+        dialog = dialog.set_directory(start_dir);
+    }
+
+    let handle = dialog.pick_file().await;
+    Ok(handle.map(|file| file.path().to_string_lossy().into_owned()))
+}
+
+#[tauri::command]
+pub async fn pick_model_file(
+    window: WebviewWindow,
+    initial_path: Option<String>,
+) -> Result<Option<String>, String> {
+    pick_single_file(
+        window,
+        "Whisper モデルを選択 (GGML .bin)",
+        "Whisper Model (*.bin, *.gguf)",
+        &["bin", "gguf"],
+        initial_path,
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn pick_glossary_file(
+    window: WebviewWindow,
+    initial_path: Option<String>,
+) -> Result<Option<String>, String> {
+    pick_single_file(
+        window,
+        "Toranomaki 辞書 (YAML) を選択",
+        "YAML Glossary",
+        &["yaml", "yml"],
+        initial_path,
+    )
+    .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_dialog_start_dir;
+    use crate::infra::os_adapter::parse_hotkey_binding;
+
+    #[test]
+    fn resolve_dialog_start_dir_handles_files_dirs_missing_and_traversal() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file_path = dir.path().join("model.gguf");
+        std::fs::write(&file_path, b"gguf").expect("write dummy file");
+
+        assert_eq!(
+            resolve_dialog_start_dir(Some(file_path.to_str().expect("utf8"))),
+            Some(dir.path().to_path_buf())
+        );
+        assert_eq!(
+            resolve_dialog_start_dir(Some(dir.path().to_str().expect("utf8"))),
+            Some(dir.path().to_path_buf())
+        );
+
+        let missing_path = dir.path().join("nonexistent_dir").join("model.gguf");
+        assert_eq!(
+            resolve_dialog_start_dir(Some(missing_path.to_str().expect("utf8"))),
+            None
+        );
+
+        assert_eq!(resolve_dialog_start_dir(Some("../secret/model.gguf")), None);
+        assert_eq!(resolve_dialog_start_dir(Some("   ")), None);
+        assert_eq!(resolve_dialog_start_dir(None), None);
+    }
+
+    #[test]
+    fn ui_recorder_hotkey_specs_parse_cleanly() {
+        for spec in [
+            "Alt+Space",
+            "Ctrl+Shift+A",
+            "Super+Alt+9",
+            "F9",
+            "Ctrl+Backquote",
+            "Ctrl+ArrowUp",
+            "Numpad0",
+            "Ctrl",
+            "RightCtrl",
+            "Alt",
+            "Shift",
+        ] {
+            parse_hotkey_binding(spec).unwrap_or_else(|err| {
+                panic!("expected '{spec}' to parse as a valid hotkey: {err}");
+            });
+        }
+    }
 }

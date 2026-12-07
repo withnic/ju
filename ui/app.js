@@ -1,9 +1,25 @@
 (function () {
   "use strict";
 
+  const DEFAULT_HOTKEY = "Alt+Space";
+  const DEFAULT_MIN_DURATION_MS = 250;
+  const DEFAULT_SILENCE_RMS_THRESHOLD = 0.01;
+  const DEFAULT_CLIPBOARD_RESTORE_DELAY_MS = 150;
+
+  function parseNumberOrDefault(raw, fallback) {
+    if (raw === null || raw === undefined) return fallback;
+    const trimmed = String(raw).trim();
+    if (trimmed === "") return fallback;
+    const parsed = Number(trimmed);
+    return Number.isFinite(parsed) ? parsed : fallback;
+  }
+
   const state = {
     config: null,
     devices: [],
+    isRecordingHotkey: false,
+    hotkeyBeforeRecord: DEFAULT_HOTKEY,
+    pendingSingleModifier: null,
   };
 
   function getTauri() {
@@ -340,13 +356,19 @@
     document.getElementById("startup-enabled").checked = Boolean(cfg.startup_enabled);
     document.getElementById("model-path").value = cfg.model_path || "";
     document.getElementById("glossary-path").value = cfg.glossary_path || "";
-    document.getElementById("hotkey-input").value = cfg.hotkey || "";
+    document.getElementById("hotkey-input").value = cfg.hotkey || DEFAULT_HOTKEY;
     document.getElementById("trigger-mode-select").value = cfg.trigger_mode || "hold";
-    document.getElementById("min-duration-ms").value = String(cfg.min_duration_ms ?? 250);
-    document.getElementById("silence-rms-threshold").value = String(cfg.silence_rms_threshold ?? 0.01);
+    document.getElementById("min-duration-ms").value = String(
+      parseNumberOrDefault(cfg.min_duration_ms, DEFAULT_MIN_DURATION_MS)
+    );
+    document.getElementById("silence-rms-threshold").value = String(
+      parseNumberOrDefault(cfg.silence_rms_threshold, DEFAULT_SILENCE_RMS_THRESHOLD)
+    );
     document.getElementById("filler-words").value = (cfg.filler_words || []).join("\n");
     document.getElementById("restore-clipboard").checked = Boolean(cfg.restore_clipboard);
-    document.getElementById("clipboard-restore-delay-ms").value = String(cfg.clipboard_restore_delay_ms ?? 150);
+    document.getElementById("clipboard-restore-delay-ms").value = String(
+      parseNumberOrDefault(cfg.clipboard_restore_delay_ms, DEFAULT_CLIPBOARD_RESTORE_DELAY_MS)
+    );
     document.getElementById("wsl-processes").value = (cfg.wsl_terminal_processes || []).join("\n");
     document.getElementById("default-output-destination").value = cfg.default_output_destination || "active_window_paste";
     document.getElementById("default-endpoint-url").value = cfg.default_endpoint_url || "";
@@ -360,17 +382,35 @@
     const selectedDevice = document.getElementById("input-device-select").value;
     const defaultEndpoint = document.getElementById("default-endpoint-url").value.trim();
 
+    const hotkeyEl = document.getElementById("hotkey-input");
+    const minDurationEl = document.getElementById("min-duration-ms");
+    const silenceRmsEl = document.getElementById("silence-rms-threshold");
+    const clipboardDelayEl = document.getElementById("clipboard-restore-delay-ms");
+
+    const resolvedHotkey = hotkeyEl.value.trim() || DEFAULT_HOTKEY;
+    const resolvedMinDuration = parseNumberOrDefault(minDurationEl.value, DEFAULT_MIN_DURATION_MS);
+    const resolvedSilenceRms = parseNumberOrDefault(silenceRmsEl.value, DEFAULT_SILENCE_RMS_THRESHOLD);
+    const resolvedClipboardDelay = parseNumberOrDefault(
+      clipboardDelayEl.value,
+      DEFAULT_CLIPBOARD_RESTORE_DELAY_MS
+    );
+
+    hotkeyEl.value = resolvedHotkey;
+    minDurationEl.value = String(resolvedMinDuration);
+    silenceRmsEl.value = String(resolvedSilenceRms);
+    clipboardDelayEl.value = String(resolvedClipboardDelay);
+
     base.input_device_name = selectedDevice ? selectedDevice : null;
     base.startup_enabled = document.getElementById("startup-enabled").checked;
     base.model_path = document.getElementById("model-path").value.trim();
     base.glossary_path = document.getElementById("glossary-path").value.trim();
-    base.hotkey = document.getElementById("hotkey-input").value.trim();
+    base.hotkey = resolvedHotkey;
     base.trigger_mode = document.getElementById("trigger-mode-select").value;
-    base.min_duration_ms = Number(document.getElementById("min-duration-ms").value);
-    base.silence_rms_threshold = Number(document.getElementById("silence-rms-threshold").value);
+    base.min_duration_ms = resolvedMinDuration;
+    base.silence_rms_threshold = resolvedSilenceRms;
     base.filler_words = splitLines(document.getElementById("filler-words").value);
     base.restore_clipboard = document.getElementById("restore-clipboard").checked;
-    base.clipboard_restore_delay_ms = Number(document.getElementById("clipboard-restore-delay-ms").value);
+    base.clipboard_restore_delay_ms = resolvedClipboardDelay;
     base.wsl_terminal_processes = splitLines(document.getElementById("wsl-processes").value);
     base.default_output_destination = document.getElementById("default-output-destination").value;
     base.default_endpoint_url = defaultEndpoint ? defaultEndpoint : null;
@@ -519,6 +559,227 @@
     }
   }
 
+  async function handleBrowseModel() {
+    const input = document.getElementById("model-path");
+    if (!input) return;
+    try {
+      const selected = await invoke("pick_model_file", {
+        initialPath: input.value.trim() || null,
+      });
+      if (typeof selected === "string" && selected.length > 0) {
+        input.value = selected;
+        setFeedback("モデルファイルを選択しました。「設定を保存」または「モデル再読込」で反映されます", false);
+      }
+    } catch (err) {
+      setFeedback("モデル選択失敗: " + String(err), true);
+    }
+  }
+
+  async function handleBrowseGlossary() {
+    const input = document.getElementById("glossary-path");
+    if (!input) return;
+    try {
+      const selected = await invoke("pick_glossary_file", {
+        initialPath: input.value.trim() || null,
+      });
+      if (typeof selected === "string" && selected.length > 0) {
+        input.value = selected;
+        setFeedback("辞書ファイルを選択しました。「設定を保存」で反映されます", false);
+      }
+    } catch (err) {
+      setFeedback("辞書選択失敗: " + String(err), true);
+    }
+  }
+
+  const SUPPORTED_HOTKEY_CODES = new Set([
+    "Space",
+    "Tab",
+    "Enter",
+    "Backspace",
+    "Delete",
+    "Insert",
+    "Home",
+    "End",
+    "PageUp",
+    "PageDown",
+    "ArrowUp",
+    "ArrowDown",
+    "ArrowLeft",
+    "ArrowRight",
+    "Backquote",
+    "Minus",
+    "Equal",
+    "BracketLeft",
+    "BracketRight",
+    "Backslash",
+    "Semicolon",
+    "Quote",
+    "Comma",
+    "Period",
+    "Slash",
+    "Numpad0",
+    "Numpad1",
+    "Numpad2",
+    "Numpad3",
+    "Numpad4",
+    "Numpad5",
+    "Numpad6",
+    "Numpad7",
+    "Numpad8",
+    "Numpad9",
+    "NumpadAdd",
+    "NumpadSubtract",
+    "NumpadMultiply",
+    "NumpadDivide",
+    "NumpadDecimal",
+    "Pause",
+    "ScrollLock",
+    "PrintScreen",
+  ]);
+
+  function isModifierCode(code) {
+    return (
+      code === "ControlLeft" ||
+      code === "ControlRight" ||
+      code === "AltLeft" ||
+      code === "AltRight" ||
+      code === "ShiftLeft" ||
+      code === "ShiftRight" ||
+      code === "MetaLeft" ||
+      code === "MetaRight"
+    );
+  }
+
+  function normalizeHotkeyCode(code) {
+    if (!code) return null;
+    const keyMatch = /^Key([A-Z])$/.exec(code);
+    if (keyMatch) return keyMatch[1];
+    const digitMatch = /^Digit([0-9])$/.exec(code);
+    if (digitMatch) return digitMatch[1];
+    const fnMatch = /^F([1-9]|1[0-9]|2[0-4])$/.exec(code);
+    if (fnMatch) return "F" + fnMatch[1];
+    if (SUPPORTED_HOTKEY_CODES.has(code)) return code;
+    return null;
+  }
+
+  function formatModifiers(event) {
+    const mods = [];
+    if (event.ctrlKey) mods.push("Ctrl");
+    if (event.altKey) mods.push("Alt");
+    if (event.shiftKey) mods.push("Shift");
+    if (event.metaKey) mods.push("Super");
+    return mods;
+  }
+
+  function stopHotkeyRecording(restoreValue) {
+    if (!state.isRecordingHotkey) return;
+    state.isRecordingHotkey = false;
+    state.pendingSingleModifier = null;
+    window.removeEventListener("keydown", handleHotkeyCaptureKeyDown, true);
+    window.removeEventListener("keyup", handleHotkeyCaptureKeyUp, true);
+
+    const input = document.getElementById("hotkey-input");
+    const btn = document.getElementById("record-hotkey-btn");
+    if (input) {
+      input.classList.remove("hotkey-recording");
+      if (restoreValue) {
+        input.value = state.hotkeyBeforeRecord;
+      }
+    }
+    if (btn) {
+      btn.textContent = "キーを記録";
+    }
+  }
+
+  function handleHotkeyCaptureKeyDown(event) {
+    if (!state.isRecordingHotkey) return;
+    event.preventDefault();
+    event.stopPropagation();
+
+    const input = document.getElementById("hotkey-input");
+    if (!input) {
+      stopHotkeyRecording(false);
+      return;
+    }
+
+    const mods = formatModifiers(event);
+    if (event.code === "Escape" && mods.length === 0) {
+      stopHotkeyRecording(true);
+      setFeedback("ホットキーの変更をキャンセルしました", false);
+      return;
+    }
+
+    if (isModifierCode(event.code)) {
+      if (mods.length === 1 && mods[0] !== "Super") {
+        state.pendingSingleModifier = mods[0];
+        input.value = mods[0] + "+... (離すと単体登録)";
+      } else {
+        state.pendingSingleModifier = null;
+        input.value = mods.length > 0 ? mods.join("+") + "+..." : "キーを押してください...";
+      }
+      return;
+    }
+
+    state.pendingSingleModifier = null;
+    const normalized = normalizeHotkeyCode(event.code);
+    if (!normalized) {
+      setFeedback("このキーはグローバルホットキーとして登録できません: " + String(event.code), true);
+      return;
+    }
+
+    const spec = mods.concat([normalized]).join("+");
+    input.value = spec;
+    stopHotkeyRecording(false);
+    setFeedback("ホットキーを「" + spec + "」に設定しました。「設定を保存」で反映されます", false);
+  }
+
+  function handleHotkeyCaptureKeyUp(event) {
+    if (!state.isRecordingHotkey) return;
+    if (!isModifierCode(event.code) || !state.pendingSingleModifier) return;
+    event.preventDefault();
+    event.stopPropagation();
+
+    const input = document.getElementById("hotkey-input");
+    const spec = state.pendingSingleModifier;
+    if (input && spec) {
+      input.value = spec;
+      stopHotkeyRecording(false);
+      setFeedback("ホットキーを「" + spec + "」に設定しました。「設定を保存」で反映されます", false);
+    }
+  }
+
+  function startHotkeyRecording() {
+    if (state.isRecordingHotkey) {
+      stopHotkeyRecording(true);
+      setFeedback("ホットキーの変更をキャンセルしました", false);
+      return;
+    }
+
+    const input = document.getElementById("hotkey-input");
+    const btn = document.getElementById("record-hotkey-btn");
+    if (!input) return;
+
+    state.hotkeyBeforeRecord = input.value.trim() || DEFAULT_HOTKEY;
+    state.pendingSingleModifier = null;
+    state.isRecordingHotkey = true;
+    input.value = "キーを押してください...";
+    input.classList.add("hotkey-recording");
+    if (btn) {
+      btn.textContent = "キャンセル";
+    }
+    input.focus();
+    window.addEventListener("keydown", handleHotkeyCaptureKeyDown, true);
+    window.addEventListener("keyup", handleHotkeyCaptureKeyUp, true);
+  }
+
+  function resetHotkeyToDefault() {
+    stopHotkeyRecording(false);
+    const input = document.getElementById("hotkey-input");
+    if (!input) return;
+    input.value = DEFAULT_HOTKEY;
+    setFeedback("ホットキーを既定値「" + DEFAULT_HOTKEY + "」に戻しました。「設定を保存」で反映されます", false);
+  }
+
   async function handleReloadModel() {
     try {
       const payload = collectConfigFromForm();
@@ -545,8 +806,33 @@
     document.getElementById("refresh-devices-btn").addEventListener("click", function () {
       void loadDevices();
     });
+    document.getElementById("browse-model-btn").addEventListener("click", function () {
+      void handleBrowseModel();
+    });
+    document.getElementById("browse-glossary-btn").addEventListener("click", function () {
+      void handleBrowseGlossary();
+    });
     document.getElementById("reload-model-btn").addEventListener("click", function () {
       void handleReloadModel();
+    });
+    document.getElementById("hotkey-input").addEventListener("click", function () {
+      if (!state.isRecordingHotkey) {
+        startHotkeyRecording();
+      }
+    });
+    document.getElementById("hotkey-input").addEventListener("blur", function (event) {
+      if (!state.isRecordingHotkey) return;
+      const recordBtn = document.getElementById("record-hotkey-btn");
+      if (event.relatedTarget && event.relatedTarget === recordBtn) {
+        return;
+      }
+      stopHotkeyRecording(true);
+    });
+    document.getElementById("record-hotkey-btn").addEventListener("click", function () {
+      startHotkeyRecording();
+    });
+    document.getElementById("reset-hotkey-btn").addEventListener("click", function () {
+      resetHotkeyToDefault();
     });
     document.getElementById("add-mode-btn").addEventListener("click", function () {
       if (!state.config) return;
@@ -587,14 +873,23 @@
     }
 
     try {
-      const [cfg, devices, status] = await Promise.all([
+      const [cfgRes, devicesRes, statusRes] = await Promise.allSettled([
         invoke("get_config"),
         invoke("list_input_devices"),
         invoke("get_status"),
       ]);
-      state.devices = devices || [];
-      applyConfigToForm(cfg);
-      renderStatus(status);
+      state.devices = devicesRes.status === "fulfilled" && devicesRes.value ? devicesRes.value : [];
+      if (cfgRes.status === "fulfilled" && cfgRes.value) {
+        applyConfigToForm(cfgRes.value);
+      }
+      if (statusRes.status === "fulfilled" && statusRes.value) {
+        renderStatus(statusRes.value);
+      }
+      if (devicesRes.status === "rejected") {
+        setFeedback("マイク一覧取得失敗: " + String(devicesRes.reason), true);
+      } else if (cfgRes.status === "rejected") {
+        setFeedback("設定読込失敗: " + String(cfgRes.reason), true);
+      }
       await loadGlossarySummary();
       await loadDiagnostics();
     } catch (err) {

@@ -845,4 +845,15 @@ fn glossary_clear_stops_watcher_broken_glossary_preserves_config_and_empty_model
         .last_error
         .as_deref()
         .is_some_and(|e| e.contains("model_path is empty")));
+
+    // 5. Saving a valid configuration clears the stale error and recovers to Idle.
+    let mut recovered_cfg = harness.controller.get_config();
+    recovered_cfg.hotkey = "Ctrl".to_string();
+    harness
+        .controller
+        .save_config(recovered_cfg)
+        .expect("saving valid hotkey config recovers from error");
+    let recovered_status = harness.controller.get_status();
+    assert_eq!(recovered_status.state, AppState::Idle);
+    assert_eq!(recovered_status.last_error, None);
 }

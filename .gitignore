@@ -17,4 +17,5 @@ BLOCKED_REPORT.md
 
 # Preset-specific ignores (rust-cli)
 target/
+dist/
 *.pdb
