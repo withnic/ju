@@ -1,0 +1,49 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "ju",
+  "version": "0.1.0",
+  "identifier": "dev.ju.app",
+  "build": {
+    "frontendDist": "../ui"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "security": {
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
+    },
+    "windows": [
+      {
+        "label": "main",
+        "url": "index.html",
+        "title": "ju Settings",
+        "width": 960,
+        "height": 740,
+        "minWidth": 720,
+        "minHeight": 540,
+        "resizable": true,
+        "visible": true
+      },
+      {
+        "label": "badge",
+        "url": "badge.html",
+        "title": "ju Status",
+        "width": 210,
+        "height": 44,
+        "resizable": false,
+        "decorations": false,
+        "alwaysOnTop": true,
+        "focusable": false,
+        "skipTaskbar": true,
+        "visible": true
+      }
+    ]
+  },
+  "bundle": {
+    "active": false,
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/icon.ico"
+    ]
+  }
+}

@@ -55,7 +55,7 @@
 * **配布・実行形態**:
   * Rust 2021 Edition（rustc 1.82+）+ Tauri v2 + Vanilla HTML/CSS/JS（Node.js ビルド依存なし）のシングルバイナリ常駐アプリ。オフラインビルド（`cargo fetch` 後の `cargo check --offline`）に対応する。
 * **完了条件（受け入れ基準）**:
-  - [ ] `docs/specs/001_initial_mvp.md` の全チェック項目を満たすこと
-  - [ ] `crates/ju-core` の依存境界チェック（`clippy.toml`）を含む `cargo clippy --all-targets -- -D warnings` および `cargo fmt --check` が警告・エラー 0 で通ること
-  - [ ] 辞書置換・フィラー除外・日英同時出力・音響メタデータ・WSL 判定・HTTP ペイロード生成・無音スキップ・アトミック保存・パス検証・モック結合シナリオのテストがすべてパスすること
-  - [ ] `reifu hook verify` がエラー 0 で通過し、`BLOCKED_REPORT.md` が生成されていないこと
+  - [x] `docs/specs/001_initial_mvp.md` の全チェック項目を満たすこと
+  - [x] `crates/ju-core` の依存境界チェック（`clippy.toml`）を含む `cargo clippy --all-targets -- -D warnings` および `cargo fmt --check` が警告・エラー 0 で通ること
+  - [x] 辞書置換・フィラー除外・日英同時出力・音響メタデータ・WSL 判定・HTTP ペイロード生成・無音スキップ・アトミック保存・パス検証・モック結合シナリオのテストがすべてパスすること
+  - [x] `reifu hook verify` がエラー 0 で通過し、`BLOCKED_REPORT.md` が生成されていないこと

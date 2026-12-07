@@ -12,7 +12,7 @@ use rubato::{
 const RESAMPLE_CHUNK_SIZE: usize = 1024;
 
 /// Metadata describing an available audio input device.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct AudioDeviceInfo {
     pub name: String,
     pub is_default: bool,

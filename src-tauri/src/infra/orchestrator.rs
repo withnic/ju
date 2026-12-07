@@ -319,6 +319,43 @@ impl Orchestrator {
         self.update_config(updated)
     }
 
+    /// Synchronizes OS startup registration without mutating `config.json`.
+    pub fn sync_startup_enabled(&self, enabled: bool, exe_path: &Path) -> JuResult<()> {
+        self.os_adapter.set_startup_enabled(enabled, exe_path)
+    }
+
+    /// Returns the canonical path of the currently loaded Whisper model, if any.
+    pub fn loaded_model_path(&self) -> Option<std::path::PathBuf> {
+        let engine = self.whisper_engine.lock().ok()?;
+        engine.loaded_model_path().map(Path::to_path_buf)
+    }
+
+    /// Returns the active compute backend of the currently loaded Whisper model, if any.
+    pub fn active_backend(&self) -> Option<ComputeBackend> {
+        let engine = self.whisper_engine.lock().ok()?;
+        engine.active_backend()
+    }
+
+    /// Returns the host operating system family reported by [`OsAdapter`].
+    pub fn target_os(&self) -> ju_core::features::routing::model::TargetOs {
+        self.os_adapter.target_os()
+    }
+
+    /// Verifies that the OS grants input/accessibility permissions required to paste.
+    pub fn check_accessibility_permission(&self) -> JuResult<()> {
+        self.os_adapter.check_accessibility_permission()
+    }
+
+    /// Records an error message and transitions state to [`AppState::Error`].
+    pub fn record_error(&self, message: impl Into<String>) {
+        let msg = message.into();
+        set_last_error(&self.last_error, msg.clone());
+        if let Ok(mut guard) = self.hotkey_adapter.lock() {
+            guard.reset();
+        }
+        self.set_state(AppState::Error { message: msg });
+    }
+
     /// Translates a global hotkey key press/release into recording start or stop+process.
     pub fn handle_hotkey_event(
         &self,

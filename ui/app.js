@@ -1,0 +1,615 @@
+(function () {
+  "use strict";
+
+  const state = {
+    config: null,
+    devices: [],
+  };
+
+  function getTauri() {
+    return window.__TAURI__ || null;
+  }
+
+  async function invoke(cmd, args) {
+    const tauri = getTauri();
+    if (!tauri || !tauri.core) {
+      throw new Error("Tauri API が利用できません");
+    }
+    return tauri.core.invoke(cmd, args);
+  }
+
+  function setFeedback(text, isError) {
+    const el = document.getElementById("save-feedback");
+    if (!el) return;
+    el.textContent = text;
+    el.classList.toggle("feedback--error", Boolean(isError));
+  }
+
+  function clearChildren(node) {
+    while (node.firstChild) {
+      node.removeChild(node.firstChild);
+    }
+  }
+
+  function splitLines(text) {
+    return text
+      .split(/\r?\n/)
+      .map(function (line) {
+        return line.trim();
+      })
+      .filter(function (line) {
+        return line.length > 0;
+      });
+  }
+
+  function switchTab(tabName) {
+    document.querySelectorAll(".tab").forEach(function (btn) {
+      btn.classList.toggle("is-active", btn.dataset.tab === tabName);
+    });
+    document.querySelectorAll(".tab-panel").forEach(function (panel) {
+      panel.classList.toggle("is-active", panel.id === "tab-" + tabName);
+    });
+    if (tabName === "history") {
+      void loadHistory();
+    } else if (tabName === "diagnostics") {
+      void loadDiagnostics();
+    }
+  }
+
+  function renderStatus(status) {
+    if (!status) return;
+
+    const pill = document.getElementById("status-pill");
+    if (pill && status.badge) {
+      const kind = status.badge.kind || "idle";
+      pill.className = "pill pill--" + kind;
+      if (kind === "recording" && typeof status.badge.elapsed_secs === "number") {
+        pill.textContent = status.badge.label + " " + String(status.badge.elapsed_secs) + "s";
+      } else {
+        pill.textContent = status.badge.label || "待機";
+      }
+    }
+
+    const modelText = document.getElementById("model-status-text");
+    if (modelText) {
+      if (status.model_loaded) {
+        const backend = status.model_backend ? String(status.model_backend).toUpperCase() : "UNKNOWN";
+        modelText.textContent = "モデル状態: 読込済み (" + backend + ")";
+      } else {
+        modelText.textContent = "モデル状態: 未読込";
+      }
+    }
+
+    const alertBanner = document.getElementById("alert-banner");
+    const alertTitle = document.getElementById("alert-title");
+    const alertMessage = document.getElementById("alert-message");
+    if (alertBanner && alertTitle && alertMessage) {
+      if (status.last_error) {
+        alertTitle.textContent = "エラー状態";
+        alertMessage.textContent = status.last_error;
+        alertBanner.hidden = false;
+      } else {
+        alertMessage.textContent = "";
+        alertBanner.hidden = true;
+      }
+    }
+
+    const accBanner = document.getElementById("accessibility-banner");
+    const accMessage = document.getElementById("accessibility-message");
+    if (accBanner && accMessage) {
+      if (!status.accessibility_ok && status.accessibility_guidance) {
+        accMessage.textContent = status.accessibility_guidance;
+        accBanner.hidden = false;
+      } else {
+        accMessage.textContent = "";
+        accBanner.hidden = true;
+      }
+    }
+  }
+
+  function renderDevices(devices, selectedName) {
+    const select = document.getElementById("input-device-select");
+    if (!select) return;
+    clearChildren(select);
+
+    const defaultOpt = document.createElement("option");
+    defaultOpt.value = "";
+    defaultOpt.textContent = "システムの既定マイク";
+    select.appendChild(defaultOpt);
+
+    (devices || []).forEach(function (dev) {
+      const opt = document.createElement("option");
+      opt.value = dev.name;
+      opt.textContent = dev.is_default ? dev.name + " (既定)" : dev.name;
+      select.appendChild(opt);
+    });
+
+    select.value = selectedName || "";
+  }
+
+  function renderGlossarySummary(summary) {
+    const summaryEl = document.getElementById("glossary-summary-text");
+    const modesEl = document.getElementById("glossary-modes-list");
+    if (!summaryEl || !modesEl || !summary) return;
+
+    const pathLabel = summary.glossary_path && summary.glossary_path.trim() ? summary.glossary_path : "未指定";
+    summaryEl.textContent =
+      "辞書: " + pathLabel + " / 用語数: " + String(summary.term_count) + " / モード数: " + String(summary.modes.length);
+
+    clearChildren(modesEl);
+    summary.modes.forEach(function (m) {
+      const li = document.createElement("li");
+      li.className = "chip";
+      li.textContent = m.mode_name + " (" + m.apps.join(", ") + ")";
+      modesEl.appendChild(li);
+    });
+  }
+
+  function createField(labelText, inputEl) {
+    const label = document.createElement("label");
+    label.className = "field";
+    const span = document.createElement("span");
+    span.textContent = labelText;
+    label.appendChild(span);
+    label.appendChild(inputEl);
+    return label;
+  }
+
+  function createCheckbox(labelText, checked, onChange) {
+    const label = document.createElement("label");
+    label.className = "field checkbox-field";
+    const input = document.createElement("input");
+    input.type = "checkbox";
+    input.checked = Boolean(checked);
+    input.addEventListener("change", function () {
+      onChange(input.checked);
+    });
+    const span = document.createElement("span");
+    span.textContent = labelText;
+    label.appendChild(input);
+    label.appendChild(span);
+    return label;
+  }
+
+  function createSelect(options, value, onChange) {
+    const select = document.createElement("select");
+    options.forEach(function (optInfo) {
+      const opt = document.createElement("option");
+      opt.value = optInfo.value;
+      opt.textContent = optInfo.label;
+      select.appendChild(opt);
+    });
+    select.value = value;
+    select.addEventListener("change", function () {
+      onChange(select.value);
+    });
+    return select;
+  }
+
+  function renderModeBehaviors() {
+    const container = document.getElementById("mode-behaviors-list");
+    if (!container || !state.config) return;
+    clearChildren(container);
+
+    const behaviors = state.config.mode_behaviors || [];
+    if (behaviors.length === 0) {
+      const empty = document.createElement("p");
+      empty.className = "hint";
+      empty.textContent = "モード別ルールは未登録です。「+ ルール追加」から追加できます。";
+      container.appendChild(empty);
+      return;
+    }
+
+    behaviors.forEach(function (mode, index) {
+      const card = document.createElement("div");
+      card.className = "subcard";
+
+      const header = document.createElement("div");
+      header.className = "subcard__header";
+      const title = document.createElement("strong");
+      title.textContent = mode.mode_name ? "モード: " + mode.mode_name : "新規モード #" + String(index + 1);
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "btn btn--danger";
+      delBtn.textContent = "削除";
+      delBtn.addEventListener("click", function () {
+        state.config.mode_behaviors.splice(index, 1);
+        renderModeBehaviors();
+      });
+      header.appendChild(title);
+      header.appendChild(delBtn);
+      card.appendChild(header);
+
+      const grid = document.createElement("div");
+      grid.className = "form-grid two-col";
+
+      const nameInput = document.createElement("input");
+      nameInput.type = "text";
+      nameInput.value = mode.mode_name || "";
+      nameInput.addEventListener("input", function () {
+        mode.mode_name = nameInput.value;
+        title.textContent = mode.mode_name ? "モード: " + mode.mode_name : "新規モード #" + String(index + 1);
+      });
+      grid.appendChild(createField("モード名 (mode_name)", nameInput));
+
+      const promptInput = document.createElement("input");
+      promptInput.type = "text";
+      promptInput.value = mode.initial_prompt || "";
+      promptInput.addEventListener("input", function () {
+        mode.initial_prompt = promptInput.value.trim() ? promptInput.value : null;
+      });
+      grid.appendChild(createField("初期プロンプト (initial_prompt)", promptInput));
+
+      grid.appendChild(
+        createField(
+          "出力言語モード (language_output)",
+          createSelect(
+            [
+              { value: "japanese_only", label: "日本語のみ (JapaneseOnly)" },
+              { value: "english_translation_only", label: "英語翻訳のみ (EnglishTranslationOnly)" },
+              { value: "bilingual_ja_en", label: "日英同時出力 (BilingualJaEn)" },
+            ],
+            mode.language_output || "japanese_only",
+            function (val) {
+              mode.language_output = val;
+            }
+          )
+        )
+      );
+
+      const templateInput = document.createElement("input");
+      templateInput.type = "text";
+      templateInput.value = mode.bilingual_template || "{ja}\n{en}";
+      templateInput.addEventListener("input", function () {
+        mode.bilingual_template = templateInput.value;
+      });
+      grid.appendChild(createField("日英テンプレート (bilingual_template)", templateInput));
+
+      grid.appendChild(
+        createField(
+          "貼り付けショートカット上書き",
+          createSelect(
+            [
+              { value: "", label: "自動判定 (WSL/OS既定)" },
+              { value: "ctrl_v", label: "Ctrl+V" },
+              { value: "ctrl_shift_v", label: "Ctrl+Shift+V" },
+              { value: "cmd_v", label: "Cmd+V" },
+            ],
+            mode.paste_shortcut_override || "",
+            function (val) {
+              mode.paste_shortcut_override = val ? val : null;
+            }
+          )
+        )
+      );
+
+      grid.appendChild(
+        createField(
+          "出力先 (output_destination)",
+          createSelect(
+            [
+              { value: "active_window_paste", label: "アクティブウィンドウペースト" },
+              { value: "http_endpoint", label: "HTTP エンドポイント" },
+              { value: "both", label: "両方" },
+            ],
+            mode.output_destination || "active_window_paste",
+            function (val) {
+              mode.output_destination = val;
+            }
+          )
+        )
+      );
+
+      const endpointInput = document.createElement("input");
+      endpointInput.type = "url";
+      endpointInput.value = mode.endpoint_url || "";
+      endpointInput.addEventListener("input", function () {
+        mode.endpoint_url = endpointInput.value.trim() ? endpointInput.value.trim() : null;
+      });
+      grid.appendChild(createField("モード専用エンドポイント URL", endpointInput));
+
+      card.appendChild(grid);
+
+      const flags = document.createElement("div");
+      flags.className = "row";
+      flags.appendChild(
+        createCheckbox("フィラー除去", mode.remove_fillers, function (checked) {
+          mode.remove_fillers = checked;
+        })
+      );
+      flags.appendChild(
+        createCheckbox("末尾句点除去", mode.strip_trailing_period, function (checked) {
+          mode.strip_trailing_period = checked;
+        })
+      );
+      flags.appendChild(
+        createCheckbox("このモードを無効化 (disabled)", mode.disabled, function (checked) {
+          mode.disabled = checked;
+        })
+      );
+      card.appendChild(flags);
+
+      container.appendChild(card);
+    });
+  }
+
+  function applyConfigToForm(cfg) {
+    state.config = JSON.parse(JSON.stringify(cfg));
+    renderDevices(state.devices, cfg.input_device_name || "");
+
+    document.getElementById("startup-enabled").checked = Boolean(cfg.startup_enabled);
+    document.getElementById("model-path").value = cfg.model_path || "";
+    document.getElementById("glossary-path").value = cfg.glossary_path || "";
+    document.getElementById("hotkey-input").value = cfg.hotkey || "";
+    document.getElementById("trigger-mode-select").value = cfg.trigger_mode || "hold";
+    document.getElementById("min-duration-ms").value = String(cfg.min_duration_ms ?? 250);
+    document.getElementById("silence-rms-threshold").value = String(cfg.silence_rms_threshold ?? 0.01);
+    document.getElementById("filler-words").value = (cfg.filler_words || []).join("\n");
+    document.getElementById("restore-clipboard").checked = Boolean(cfg.restore_clipboard);
+    document.getElementById("clipboard-restore-delay-ms").value = String(cfg.clipboard_restore_delay_ms ?? 150);
+    document.getElementById("wsl-processes").value = (cfg.wsl_terminal_processes || []).join("\n");
+    document.getElementById("default-output-destination").value = cfg.default_output_destination || "active_window_paste";
+    document.getElementById("default-endpoint-url").value = cfg.default_endpoint_url || "";
+    document.getElementById("allow-external-endpoints").checked = Boolean(cfg.allow_external_endpoints);
+
+    renderModeBehaviors();
+  }
+
+  function collectConfigFromForm() {
+    const base = state.config ? JSON.parse(JSON.stringify(state.config)) : {};
+    const selectedDevice = document.getElementById("input-device-select").value;
+    const defaultEndpoint = document.getElementById("default-endpoint-url").value.trim();
+
+    base.input_device_name = selectedDevice ? selectedDevice : null;
+    base.startup_enabled = document.getElementById("startup-enabled").checked;
+    base.model_path = document.getElementById("model-path").value.trim();
+    base.glossary_path = document.getElementById("glossary-path").value.trim();
+    base.hotkey = document.getElementById("hotkey-input").value.trim();
+    base.trigger_mode = document.getElementById("trigger-mode-select").value;
+    base.min_duration_ms = Number(document.getElementById("min-duration-ms").value);
+    base.silence_rms_threshold = Number(document.getElementById("silence-rms-threshold").value);
+    base.filler_words = splitLines(document.getElementById("filler-words").value);
+    base.restore_clipboard = document.getElementById("restore-clipboard").checked;
+    base.clipboard_restore_delay_ms = Number(document.getElementById("clipboard-restore-delay-ms").value);
+    base.wsl_terminal_processes = splitLines(document.getElementById("wsl-processes").value);
+    base.default_output_destination = document.getElementById("default-output-destination").value;
+    base.default_endpoint_url = defaultEndpoint ? defaultEndpoint : null;
+    base.allow_external_endpoints = document.getElementById("allow-external-endpoints").checked;
+    base.mode_behaviors = (base.mode_behaviors || []).map(function (mode) {
+      return Object.assign({}, mode, {
+        mode_name: (mode.mode_name || "").trim(),
+      });
+    });
+    return base;
+  }
+
+  async function copyText(text, label) {
+    try {
+      await navigator.clipboard.writeText(text);
+      setFeedback(label + " をコピーしました", false);
+    } catch (_err) {
+      setFeedback("クリップボードへのコピーに失敗しました", true);
+    }
+  }
+
+  async function loadDevices() {
+    try {
+      const devices = await invoke("list_input_devices");
+      state.devices = devices || [];
+      renderDevices(state.devices, state.config ? state.config.input_device_name : "");
+    } catch (err) {
+      setFeedback("マイク一覧取得失敗: " + String(err), true);
+    }
+  }
+
+  async function loadGlossarySummary() {
+    try {
+      const summary = await invoke("get_glossary_summary");
+      renderGlossarySummary(summary);
+    } catch (err) {
+      setFeedback("辞書情報取得失敗: " + String(err), true);
+    }
+  }
+
+  async function loadHistory() {
+    const listEl = document.getElementById("history-list");
+    if (!listEl) return;
+    clearChildren(listEl);
+
+    try {
+      const records = await invoke("get_history");
+      if (!records || records.length === 0) {
+        const empty = document.createElement("p");
+        empty.className = "hint";
+        empty.textContent = "履歴はまだありません。";
+        listEl.appendChild(empty);
+        return;
+      }
+
+      records.forEach(function (rec) {
+        const item = document.createElement("article");
+        item.className = "subcard";
+
+        const header = document.createElement("div");
+        header.className = "subcard__header";
+
+        const meta = document.createElement("div");
+        meta.className = "history-meta";
+        const modeText = rec.matched_mode ? rec.matched_mode : "既定";
+        meta.textContent = rec.timestamp + " | " + rec.active_app + " | モード: " + modeText;
+
+        const copyBtn = document.createElement("button");
+        copyBtn.type = "button";
+        copyBtn.className = "btn";
+        copyBtn.textContent = "コピー";
+        copyBtn.addEventListener("click", function () {
+          void copyText(rec.final_text || "", "履歴テキスト");
+        });
+
+        header.appendChild(meta);
+        header.appendChild(copyBtn);
+        item.appendChild(header);
+
+        const finalP = document.createElement("p");
+        finalP.className = "history-body";
+        finalP.textContent = "出力: " + (rec.final_text || "");
+        item.appendChild(finalP);
+
+        if (rec.raw_text && rec.raw_text !== rec.final_text) {
+          const rawP = document.createElement("p");
+          rawP.className = "history-meta";
+          rawP.textContent = "認識: " + rec.raw_text;
+          item.appendChild(rawP);
+        }
+
+        if (rec.translated_text) {
+          const transP = document.createElement("p");
+          transP.className = "history-meta";
+          transP.textContent = "翻訳: " + rec.translated_text;
+          item.appendChild(transP);
+        }
+
+        if (rec.audio) {
+          const audioP = document.createElement("p");
+          audioP.className = "history-meta";
+          audioP.textContent =
+            "音響: " +
+            String(rec.audio.duration_ms) +
+            "ms / " +
+            Number(rec.audio.rms_db).toFixed(1) +
+            "dB / 音量 " +
+            Number(rec.audio.normalized_volume).toFixed(2) +
+            " / 感情 " +
+            rec.audio.estimated_emotion;
+          item.appendChild(audioP);
+        }
+
+        listEl.appendChild(item);
+      });
+    } catch (err) {
+      const errP = document.createElement("p");
+      errP.className = "hint";
+      errP.textContent = "履歴の読み込みに失敗しました: " + String(err);
+      listEl.appendChild(errP);
+    }
+  }
+
+  async function loadDiagnostics() {
+    const out = document.getElementById("diagnostics-output");
+    if (!out) return;
+    try {
+      const text = await invoke("get_diagnostics");
+      out.textContent = text;
+    } catch (err) {
+      out.textContent = "診断情報の取得に失敗しました: " + String(err);
+    }
+  }
+
+  async function handleSaveConfig() {
+    try {
+      const payload = collectConfigFromForm();
+      const saved = await invoke("save_config", { config: payload });
+      applyConfigToForm(saved);
+      await loadGlossarySummary();
+      const status = await invoke("get_status");
+      renderStatus(status);
+      setFeedback("設定を保存しました", false);
+    } catch (err) {
+      setFeedback("保存エラー: " + String(err), true);
+    }
+  }
+
+  async function handleReloadModel() {
+    try {
+      const payload = collectConfigFromForm();
+      await invoke("save_config", { config: payload });
+      const res = await invoke("reload_model");
+      const status = await invoke("get_status");
+      renderStatus(status);
+      setFeedback("モデルを再読込しました (" + String(res.backend).toUpperCase() + ")", false);
+    } catch (err) {
+      setFeedback("モデル読込失敗: " + String(err), true);
+    }
+  }
+
+  function wireEvents() {
+    document.querySelectorAll(".tab").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        switchTab(btn.dataset.tab);
+      });
+    });
+
+    document.getElementById("save-config-btn").addEventListener("click", function () {
+      void handleSaveConfig();
+    });
+    document.getElementById("refresh-devices-btn").addEventListener("click", function () {
+      void loadDevices();
+    });
+    document.getElementById("reload-model-btn").addEventListener("click", function () {
+      void handleReloadModel();
+    });
+    document.getElementById("add-mode-btn").addEventListener("click", function () {
+      if (!state.config) return;
+      state.config.mode_behaviors = state.config.mode_behaviors || [];
+      state.config.mode_behaviors.push({
+        mode_name: "",
+        initial_prompt: null,
+        language_output: "japanese_only",
+        bilingual_template: "{ja}\n{en}",
+        remove_fillers: true,
+        strip_trailing_period: false,
+        paste_shortcut_override: null,
+        output_destination: "active_window_paste",
+        endpoint_url: null,
+        disabled: false,
+      });
+      renderModeBehaviors();
+    });
+    document.getElementById("refresh-history-btn").addEventListener("click", function () {
+      void loadHistory();
+    });
+    document.getElementById("refresh-diagnostics-btn").addEventListener("click", function () {
+      void loadDiagnostics();
+    });
+    document.getElementById("copy-diagnostics-btn").addEventListener("click", function () {
+      const out = document.getElementById("diagnostics-output");
+      void copyText(out ? out.textContent : "", "診断情報");
+    });
+  }
+
+  async function init() {
+    wireEvents();
+
+    const tauri = getTauri();
+    if (!tauri || !tauri.core || !tauri.event) {
+      setFeedback("Tauri ランタイム外で表示しています", true);
+      return;
+    }
+
+    try {
+      const [cfg, devices, status] = await Promise.all([
+        invoke("get_config"),
+        invoke("list_input_devices"),
+        invoke("get_status"),
+      ]);
+      state.devices = devices || [];
+      applyConfigToForm(cfg);
+      renderStatus(status);
+      await loadGlossarySummary();
+      await loadDiagnostics();
+    } catch (err) {
+      setFeedback("初期読込失敗: " + String(err), true);
+    }
+
+    await tauri.event.listen("ju:status-changed", function (event) {
+      renderStatus(event.payload);
+    });
+    await tauri.event.listen("ju:open-tab", function (event) {
+      if (typeof event.payload === "string") {
+        switchTab(event.payload);
+      }
+    });
+  }
+
+  document.addEventListener("DOMContentLoaded", init);
+})();

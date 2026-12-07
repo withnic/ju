@@ -4,8 +4,14 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>ju Status</title>
+  <link rel="stylesheet" href="badge.css" />
 </head>
 <body>
-  <div id="badge">待機</div>
+  <div id="badge" class="badge badge--idle" data-state="idle">
+    <span class="badge__dot" aria-hidden="true"></span>
+    <span id="badge-label" class="badge__label">待機</span>
+    <span id="badge-timer" class="badge__timer" hidden>0s</span>
+  </div>
+  <script src="badge.js" defer></script>
 </body>
 </html>

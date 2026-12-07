@@ -5,12 +5,284 @@ pub mod presentation;
 
 pub use ju_core;
 
-use ju_core::features::config::model::AppConfig;
-use ju_core::features::config::service::validate_config;
-use ju_core::shared::error::JuResult;
+use std::cell::RefCell;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-/// Minimal entry point used until Tauri v2 integration in Phase 4.
+use global_hotkey::GlobalHotKeyEvent;
+use ju_core::features::glossary::model::VoiceGlossary;
+use ju_core::shared::error::{JuError, JuResult};
+use tauri::{AppHandle, Manager, WindowEvent};
+
+use crate::infra::audio_capture::CpalAudioCapture;
+use crate::infra::glossary_watcher::{
+    load_glossary_file, GlossaryReloadEvent, GlossaryWatcher, ThreadedDebounceScheduler,
+};
+use crate::infra::http_client::ReqwestEndpointClient;
+use crate::infra::orchestrator::{AppState, Orchestrator};
+use crate::infra::os_adapter::{
+    from_global_hotkey_state, parse_hotkey_spec, GlobalHotkeyRegistrar, NativeOsAdapter,
+    TokioDelayScheduler,
+};
+use crate::infra::storage::AppStorage;
+use crate::infra::whisper_engine::WhisperRsEngine;
+use crate::infra::SystemClock;
+use crate::presentation::badge::position_badge_window;
+use crate::presentation::commands::{
+    emit_status_events, get_config, get_diagnostics, get_glossary_summary, get_history, get_status,
+    list_input_devices, reload_model, save_config, AppController, GlossaryReloader, HotkeyReloader,
+};
+use crate::presentation::{collect_env_home_dirs, mask_sensitive_text};
+
+thread_local! {
+    static MAIN_HOTKEY_REGISTRAR: RefCell<Option<GlobalHotkeyRegistrar>> = const { RefCell::new(None) };
+}
+
+struct TauriHotkeyReloader {
+    app: AppHandle,
+    orchestrator: Arc<Orchestrator>,
+    home_dirs: Vec<String>,
+}
+
+impl HotkeyReloader for TauriHotkeyReloader {
+    fn register_hotkey(&self, spec: &str) -> JuResult<()> {
+        parse_hotkey_spec(spec)?;
+        let spec_owned = spec.to_string();
+        let app = self.app.clone();
+        let orchestrator = Arc::clone(&self.orchestrator);
+        let home_dirs = self.home_dirs.clone();
+        self.app
+            .run_on_main_thread(move || {
+                let res = MAIN_HOTKEY_REGISTRAR.with(|slot| -> JuResult<()> {
+                    let mut guard = slot.borrow_mut();
+                    if guard.is_none() {
+                        *guard = Some(GlobalHotkeyRegistrar::new()?);
+                    }
+                    if let Some(registrar) = guard.as_mut() {
+                        registrar.register(&spec_owned)?;
+                    }
+                    Ok(())
+                });
+                if let Err(err) = res {
+                    orchestrator.record_error(mask_sensitive_text(&err.to_string(), &home_dirs));
+                    if let Some(controller) = app.try_state::<Arc<AppController>>() {
+                        emit_status_events(&app, &controller);
+                    }
+                }
+            })
+            .map_err(|err| JuError::OutputError(format!("failed to schedule hotkey update: {err}")))
+    }
+}
+
+struct TauriGlossaryReloader {
+    watcher: Mutex<Option<GlossaryWatcher>>,
+    orchestrator: Arc<Orchestrator>,
+    home_dirs: Vec<String>,
+}
+
+impl TauriGlossaryReloader {
+    fn start_watching(&self, path: &str) -> JuResult<VoiceGlossary> {
+        let orchestrator = Arc::clone(&self.orchestrator);
+        let home_dirs = self.home_dirs.clone();
+        let watcher = GlossaryWatcher::start(
+            path,
+            Duration::from_millis(200),
+            Arc::new(ThreadedDebounceScheduler::new()),
+            move |event| match event {
+                GlossaryReloadEvent::Reloaded(glossary) => {
+                    orchestrator.update_glossary(glossary);
+                }
+                GlossaryReloadEvent::Error(err) => {
+                    orchestrator.record_error(mask_sensitive_text(&err.to_string(), &home_dirs));
+                }
+            },
+        )?;
+        let initial = watcher.current_glossary();
+        let mut guard = self
+            .watcher
+            .lock()
+            .map_err(|_| JuError::OutputError("glossary watcher slot lock poisoned".to_string()))?;
+        *guard = Some(watcher);
+        Ok(initial)
+    }
+}
+
+impl GlossaryReloader for TauriGlossaryReloader {
+    fn reload_glossary_path(&self, path: &str) -> JuResult<VoiceGlossary> {
+        self.start_watching(path)
+    }
+}
+
+fn spawn_hotkey_event_listener(orchestrator: Arc<Orchestrator>) {
+    std::thread::spawn(move || {
+        let receiver = GlobalHotKeyEvent::receiver();
+        while let Ok(event) = receiver.recv() {
+            let key_event = from_global_hotkey_state(event.state);
+            let _ = orchestrator.handle_hotkey_event(key_event);
+        }
+    });
+}
+
+fn spawn_recording_elapsed_ticker(
+    runtime: &tokio::runtime::Handle,
+    orchestrator: Arc<Orchestrator>,
+    notify: Arc<tokio::sync::Notify>,
+) {
+    runtime.spawn(async move {
+        loop {
+            while matches!(orchestrator.state(), AppState::Recording { .. }) {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                let _ = orchestrator.poll_recording_elapsed();
+            }
+            notify.notified().await;
+        }
+    });
+}
+
+/// Starts the Tauri v2 desktop application with system tray, status badge, and settings UI.
 pub fn run() -> JuResult<()> {
-    let config = AppConfig::default();
-    validate_config(&config)
+    let builder = tauri::Builder::default()
+        .setup(|app| {
+            let data_dir = app.path().app_data_dir()?;
+            let storage = AppStorage::new(data_dir).map_err(|e| e.to_string())?;
+            let config = storage.load_or_init_config().map_err(|e| e.to_string())?;
+
+            let mut startup_errors: Vec<String> = Vec::new();
+            let initial_glossary = if config.glossary_path.trim().is_empty() {
+                VoiceGlossary::default()
+            } else {
+                match load_glossary_file(&config.glossary_path) {
+                    Ok(g) => g,
+                    Err(err) => {
+                        startup_errors.push(err.to_string());
+                        VoiceGlossary::default()
+                    }
+                }
+            };
+
+            let runtime_handle =
+                tauri::async_runtime::block_on(async { tokio::runtime::Handle::current() });
+            let delay_scheduler = Arc::new(TokioDelayScheduler::new(runtime_handle.clone()));
+            let endpoint_client =
+                Arc::new(ReqwestEndpointClient::new().map_err(|e| e.to_string())?);
+            let audio_capture = Arc::new(Mutex::new(CpalAudioCapture::new()));
+            let whisper_engine = Arc::new(Mutex::new(WhisperRsEngine::new()));
+            let os_adapter = Arc::new(NativeOsAdapter::new());
+            let clock = Arc::new(SystemClock::new());
+
+            let orchestrator = Arc::new(
+                Orchestrator::new(
+                    storage,
+                    config.clone(),
+                    initial_glossary,
+                    audio_capture,
+                    whisper_engine,
+                    os_adapter,
+                    endpoint_client,
+                    delay_scheduler,
+                    clock,
+                    Some(runtime_handle.clone()),
+                )
+                .map_err(|e| e.to_string())?,
+            );
+
+            if !config.model_path.trim().is_empty() {
+                if let Err(err) = orchestrator.load_model(&config.model_path) {
+                    startup_errors.push(err.to_string());
+                }
+            }
+
+            let home_dirs = collect_env_home_dirs();
+            let exe_path = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("ju"));
+
+            let hotkey_reloader: Arc<dyn HotkeyReloader> = Arc::new(TauriHotkeyReloader {
+                app: app.handle().clone(),
+                orchestrator: Arc::clone(&orchestrator),
+                home_dirs: home_dirs.clone(),
+            });
+            let glossary_reloader = Arc::new(TauriGlossaryReloader {
+                watcher: Mutex::new(None),
+                orchestrator: Arc::clone(&orchestrator),
+                home_dirs: home_dirs.clone(),
+            });
+
+            if !config.glossary_path.trim().is_empty() {
+                if let Err(err) = glossary_reloader.start_watching(&config.glossary_path) {
+                    startup_errors.push(err.to_string());
+                }
+            }
+
+            let initial_hotkey_res = MAIN_HOTKEY_REGISTRAR.with(|slot| -> JuResult<()> {
+                let mut guard = slot.borrow_mut();
+                let mut registrar = GlobalHotkeyRegistrar::new()?;
+                registrar.register(&config.hotkey)?;
+                *guard = Some(registrar);
+                Ok(())
+            });
+            if let Err(err) = initial_hotkey_res {
+                startup_errors.push(err.to_string());
+            } else {
+                spawn_hotkey_event_listener(Arc::clone(&orchestrator));
+            }
+
+            if let Some(first_err) = startup_errors.into_iter().next() {
+                orchestrator.record_error(mask_sensitive_text(&first_err, &home_dirs));
+            }
+
+            let controller = Arc::new(
+                AppController::new(Arc::clone(&orchestrator), exe_path, home_dirs)
+                    .with_reloaders(Some(hotkey_reloader), Some(glossary_reloader)),
+            );
+
+            let recording_notify = Arc::new(tokio::sync::Notify::new());
+            let listener_app = app.handle().clone();
+            let listener_controller = Arc::downgrade(&controller);
+            let listener_notify = Arc::clone(&recording_notify);
+            orchestrator.on_state_change(Arc::new(move |state| {
+                if matches!(state, AppState::Recording { .. }) {
+                    listener_notify.notify_one();
+                }
+                if let Some(ctrl) = listener_controller.upgrade() {
+                    emit_status_events(&listener_app, &ctrl);
+                }
+            }));
+
+            spawn_recording_elapsed_ticker(
+                &runtime_handle,
+                Arc::clone(&orchestrator),
+                recording_notify,
+            );
+
+            app.manage(Arc::clone(&controller));
+            presentation::tray::setup_tray(app)?;
+            position_badge_window(app.handle());
+            emit_status_events(app.handle(), &controller);
+
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                if window.label() == "main" {
+                    api.prevent_close();
+                    let _ = window.hide();
+                } else if window.label() == "badge" {
+                    api.prevent_close();
+                }
+            }
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_config,
+            save_config,
+            reload_model,
+            list_input_devices,
+            get_glossary_summary,
+            get_history,
+            get_diagnostics,
+            get_status
+        ]);
+
+    builder
+        .run(tauri::generate_context!())
+        .map_err(|err| JuError::OutputError(format!("Tauri runtime error: {err}")))
 }

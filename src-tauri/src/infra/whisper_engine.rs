@@ -6,7 +6,8 @@ use ju_core::shared::error::{JuError, JuResult};
 use crate::infra::storage::validate_existing_file_path;
 
 /// Execution backend selected by a [`WhisperEngine`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ComputeBackend {
     Cuda,
     Metal,
