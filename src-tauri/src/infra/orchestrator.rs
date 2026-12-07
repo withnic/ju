@@ -1,0 +1,628 @@
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+
+use ju_core::features::audio::model::AudioSkipReason;
+use ju_core::features::audio::service::analyze_pcm;
+use ju_core::features::config::model::{
+    AppConfig, LanguageOutputMode, OutputDestination, TranscriptionRecord,
+};
+use ju_core::features::config::service::{resolve_mode_behavior, validate_config};
+use ju_core::features::glossary::model::VoiceGlossary;
+use ju_core::features::glossary::service::resolve_mode;
+use ju_core::features::pipeline::model::{PipelineInput, SkipReason};
+use ju_core::features::pipeline::service::run_pipeline;
+use ju_core::features::routing::model::OutputPlan;
+use ju_core::features::routing::service::build_output_plan;
+use ju_core::shared::clock::Clock;
+use ju_core::shared::error::{JuError, JuResult};
+use serde::{Deserialize, Serialize};
+use tokio::task::JoinHandle;
+
+use crate::infra::audio_capture::{AudioCapture, AudioDeviceInfo};
+use crate::infra::http_client::EndpointClient;
+use crate::infra::os_adapter::{
+    paste_with_optional_restore, DelayScheduler, HotkeyAction, HotkeyKeyEvent,
+    HotkeyTriggerAdapter, OsAdapter,
+};
+use crate::infra::storage::AppStorage;
+use crate::infra::whisper_engine::{ComputeBackend, WhisperEngine};
+
+/// Observable runtime state machine of the [`Orchestrator`] (used by tray and status badge UI).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "state")]
+pub enum AppState {
+    Idle,
+    Recording {
+        active_app: String,
+        started_at_ms: u64,
+        elapsed_ms: u64,
+    },
+    Transcribing {
+        active_app: String,
+    },
+    Outputting {
+        active_app: String,
+    },
+    Error {
+        message: String,
+    },
+}
+
+/// Reason a completed recording did not produce output or a history record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OrchestratorSkipReason {
+    ModeDisabled,
+    Audio(AudioSkipReason),
+    Pipeline(SkipReason),
+}
+
+/// Outcome returned by [`Orchestrator::stop_recording_and_process`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum PipelineRunOutcome {
+    Skipped(OrchestratorSkipReason),
+    Completed {
+        record: Box<TranscriptionRecord>,
+        output_plan: Box<OutputPlan>,
+    },
+}
+
+/// Callback invoked whenever [`AppState`] transitions.
+pub type StateListener = Arc<dyn Fn(AppState) + Send + Sync + 'static>;
+
+#[derive(Debug, Clone)]
+struct RecordingSession {
+    active_app: String,
+    started_at_ms: u64,
+}
+
+fn set_last_error(slot: &Arc<Mutex<Option<String>>>, message: String) {
+    match slot.lock() {
+        Ok(mut guard) => *guard = Some(message),
+        Err(poisoned) => *poisoned.into_inner() = Some(message),
+    }
+}
+
+/// Coordinates recording, audio analysis, Whisper inference, Core post-processing,
+/// output routing (paste + async HTTP POST), and history persistence.
+pub struct Orchestrator {
+    storage: AppStorage,
+    audio_capture: Arc<Mutex<dyn AudioCapture>>,
+    whisper_engine: Arc<Mutex<dyn WhisperEngine>>,
+    os_adapter: Arc<dyn OsAdapter>,
+    endpoint_client: Arc<dyn EndpointClient>,
+    delay_scheduler: Arc<dyn DelayScheduler>,
+    clock: Arc<dyn Clock>,
+    runtime_handle: Option<tokio::runtime::Handle>,
+    config: RwLock<AppConfig>,
+    glossary: RwLock<VoiceGlossary>,
+    state: Mutex<AppState>,
+    hotkey_adapter: Mutex<HotkeyTriggerAdapter>,
+    active_session: Mutex<Option<RecordingSession>>,
+    state_listeners: Mutex<Vec<StateListener>>,
+    last_error: Arc<Mutex<Option<String>>>,
+    record_seq: AtomicU64,
+    pending_http_tasks: Mutex<Vec<JoinHandle<()>>>,
+}
+
+impl Orchestrator {
+    /// Creates a new [`Orchestrator`] after validating `initial_config`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        storage: AppStorage,
+        initial_config: AppConfig,
+        initial_glossary: VoiceGlossary,
+        audio_capture: Arc<Mutex<dyn AudioCapture>>,
+        whisper_engine: Arc<Mutex<dyn WhisperEngine>>,
+        os_adapter: Arc<dyn OsAdapter>,
+        endpoint_client: Arc<dyn EndpointClient>,
+        delay_scheduler: Arc<dyn DelayScheduler>,
+        clock: Arc<dyn Clock>,
+        runtime_handle: Option<tokio::runtime::Handle>,
+    ) -> JuResult<Self> {
+        validate_config(&initial_config)?;
+        let trigger_mode = initial_config.trigger_mode.clone();
+        Ok(Self {
+            storage,
+            audio_capture,
+            whisper_engine,
+            os_adapter,
+            endpoint_client,
+            delay_scheduler,
+            clock,
+            runtime_handle,
+            config: RwLock::new(initial_config),
+            glossary: RwLock::new(initial_glossary),
+            state: Mutex::new(AppState::Idle),
+            hotkey_adapter: Mutex::new(HotkeyTriggerAdapter::new(trigger_mode)),
+            active_session: Mutex::new(None),
+            state_listeners: Mutex::new(Vec::new()),
+            last_error: Arc::new(Mutex::new(None)),
+            record_seq: AtomicU64::new(0),
+            pending_http_tasks: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn set_state(&self, next: AppState) {
+        {
+            match self.state.lock() {
+                Ok(mut guard) => *guard = next.clone(),
+                Err(poisoned) => *poisoned.into_inner() = next.clone(),
+            }
+        }
+        let listeners = match self.state_listeners.lock() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        };
+        for listener in listeners {
+            listener(next.clone());
+        }
+    }
+
+    fn fail_with_error(&self, err: &JuError) {
+        let message = err.to_string();
+        set_last_error(&self.last_error, message.clone());
+        if let Ok(mut guard) = self.hotkey_adapter.lock() {
+            guard.reset();
+        }
+        self.set_state(AppState::Error { message });
+    }
+
+    /// Returns a snapshot of the current [`AppState`].
+    pub fn state(&self) -> AppState {
+        match self.state.lock() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+
+    /// Registers a callback invoked on every state transition.
+    pub fn on_state_change(&self, listener: StateListener) {
+        match self.state_listeners.lock() {
+            Ok(mut guard) => guard.push(listener),
+            Err(poisoned) => poisoned.into_inner().push(listener),
+        }
+    }
+
+    /// Returns a snapshot of the current [`AppConfig`].
+    pub fn config(&self) -> AppConfig {
+        match self.config.read() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+
+    /// Validates, persists, and applies a new [`AppConfig`].
+    ///
+    /// Also recovers from `AppState::Error` back to `AppState::Idle` when valid.
+    pub fn update_config(&self, new_config: AppConfig) -> JuResult<()> {
+        validate_config(&new_config)?;
+        self.storage.save_config(&new_config)?;
+        let trigger_mode = new_config.trigger_mode.clone();
+        match self.config.write() {
+            Ok(mut guard) => *guard = new_config,
+            Err(poisoned) => *poisoned.into_inner() = new_config,
+        }
+        if let Ok(mut adapter) = self.hotkey_adapter.lock() {
+            adapter.set_mode(trigger_mode);
+        }
+        if matches!(self.state(), AppState::Error { .. }) {
+            self.set_state(AppState::Idle);
+        }
+        Ok(())
+    }
+
+    /// Returns a snapshot of the current [`VoiceGlossary`].
+    pub fn glossary(&self) -> VoiceGlossary {
+        match self.glossary.read() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+
+    /// Replaces the active in-memory [`VoiceGlossary`] (e.g., from [`GlossaryWatcher`]).
+    pub fn update_glossary(&self, glossary: VoiceGlossary) {
+        match self.glossary.write() {
+            Ok(mut guard) => *guard = glossary,
+            Err(poisoned) => *poisoned.into_inner() = glossary,
+        }
+    }
+
+    /// Loads the Whisper GGUF model at `model_path` into the inference worker.
+    pub fn load_model(&self, model_path: &str) -> JuResult<ComputeBackend> {
+        let res = {
+            let mut engine = self
+                .whisper_engine
+                .lock()
+                .map_err(|_| JuError::InferenceError("whisper engine lock poisoned".to_string()))?;
+            engine.load_model(model_path)
+        };
+        match res {
+            Ok(backend) => {
+                if matches!(self.state(), AppState::Error { .. }) {
+                    self.set_state(AppState::Idle);
+                }
+                Ok(backend)
+            }
+            Err(err) => {
+                self.fail_with_error(&err);
+                Err(err)
+            }
+        }
+    }
+
+    /// Reloads the currently configured Whisper GGUF model from disk.
+    pub fn reload_model(&self) -> JuResult<ComputeBackend> {
+        let res = {
+            let mut engine = self
+                .whisper_engine
+                .lock()
+                .map_err(|_| JuError::InferenceError("whisper engine lock poisoned".to_string()))?;
+            engine.reload_model()
+        };
+        match res {
+            Ok(backend) => {
+                if matches!(self.state(), AppState::Error { .. }) {
+                    self.set_state(AppState::Idle);
+                }
+                Ok(backend)
+            }
+            Err(err) => {
+                self.fail_with_error(&err);
+                Err(err)
+            }
+        }
+    }
+
+    /// Lists available audio input devices via the configured [`AudioCapture`].
+    pub fn list_input_devices(&self) -> JuResult<Vec<AudioDeviceInfo>> {
+        let capture = self
+            .audio_capture
+            .lock()
+            .map_err(|_| JuError::AudioError("audio capture lock poisoned".to_string()))?;
+        capture.list_input_devices()
+    }
+
+    /// Reads persisted transcription history (newest-first, up to 20 items).
+    pub fn history(&self) -> JuResult<Vec<TranscriptionRecord>> {
+        self.storage.load_history()
+    }
+
+    /// Returns the most recent error message recorded by the pipeline or async HTTP tasks.
+    pub fn last_error(&self) -> Option<String> {
+        match self.last_error.lock() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+
+    /// Clears the recorded last error and returns from `Error` to `Idle` if applicable.
+    pub fn clear_error(&self) {
+        match self.last_error.lock() {
+            Ok(mut guard) => *guard = None,
+            Err(poisoned) => *poisoned.into_inner() = None,
+        }
+        if matches!(self.state(), AppState::Error { .. }) {
+            self.set_state(AppState::Idle);
+        }
+    }
+
+    /// Updates OS startup registration and persists `startup_enabled` in `config.json`.
+    pub fn set_startup_enabled(&self, enabled: bool, exe_path: &Path) -> JuResult<()> {
+        self.os_adapter.set_startup_enabled(enabled, exe_path)?;
+        let mut updated = self.config();
+        updated.startup_enabled = enabled;
+        self.update_config(updated)
+    }
+
+    /// Translates a global hotkey key press/release into recording start or stop+process.
+    pub fn handle_hotkey_event(
+        &self,
+        event: HotkeyKeyEvent,
+    ) -> JuResult<Option<PipelineRunOutcome>> {
+        let action = {
+            let mut adapter = self
+                .hotkey_adapter
+                .lock()
+                .map_err(|_| JuError::AudioError("hotkey adapter lock poisoned".to_string()))?;
+            adapter.on_event(event)
+        };
+
+        match action {
+            Some(HotkeyAction::StartRecording) => {
+                self.start_recording()?;
+                Ok(None)
+            }
+            Some(HotkeyAction::StopRecording) => self.stop_recording_and_process().map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// Captures the foreground app name, starts audio recording, and transitions to `Recording`.
+    pub fn start_recording(&self) -> JuResult<()> {
+        if !matches!(self.state(), AppState::Idle) {
+            return Err(JuError::AudioError(
+                "cannot start recording when orchestrator is not Idle".to_string(),
+            ));
+        }
+
+        let active_app = match self.os_adapter.active_app_name() {
+            Ok(app) => app,
+            Err(err) => {
+                self.fail_with_error(&err);
+                return Err(err);
+            }
+        };
+
+        let device_name = self.config().input_device_name;
+        let start_res = {
+            let mut capture = self
+                .audio_capture
+                .lock()
+                .map_err(|_| JuError::AudioError("audio capture lock poisoned".to_string()))?;
+            capture.start_recording(device_name.as_deref())
+        };
+        if let Err(err) = start_res {
+            self.fail_with_error(&err);
+            return Err(err);
+        }
+
+        let started_at_ms = self.clock.now_ms();
+        match self.active_session.lock() {
+            Ok(mut guard) => {
+                *guard = Some(RecordingSession {
+                    active_app: active_app.clone(),
+                    started_at_ms,
+                })
+            }
+            Err(poisoned) => {
+                *poisoned.into_inner() = Some(RecordingSession {
+                    active_app: active_app.clone(),
+                    started_at_ms,
+                })
+            }
+        }
+
+        self.set_state(AppState::Recording {
+            active_app,
+            started_at_ms,
+            elapsed_ms: 0,
+        });
+        Ok(())
+    }
+
+    /// Refreshes and returns the elapsed recording duration in milliseconds when recording.
+    pub fn poll_recording_elapsed(&self) -> Option<u64> {
+        let session = match self.active_session.lock() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }?;
+
+        let elapsed_ms = self.clock.now_ms().saturating_sub(session.started_at_ms);
+        self.set_state(AppState::Recording {
+            active_app: session.active_app,
+            started_at_ms: session.started_at_ms,
+            elapsed_ms,
+        });
+        Some(elapsed_ms)
+    }
+
+    /// Stops recording and runs the full transcription, post-processing, output, and history flow.
+    pub fn stop_recording_and_process(&self) -> JuResult<PipelineRunOutcome> {
+        let session = match self.active_session.lock() {
+            Ok(mut guard) => guard.take(),
+            Err(poisoned) => poisoned.into_inner().take(),
+        }
+        .ok_or_else(|| JuError::AudioError("no active recording session".to_string()))?;
+
+        let recorded = {
+            let mut capture = self
+                .audio_capture
+                .lock()
+                .map_err(|_| JuError::AudioError("audio capture lock poisoned".to_string()))?;
+            capture.stop_recording()
+        };
+        let recorded = match recorded {
+            Ok(audio) => audio,
+            Err(err) => {
+                self.fail_with_error(&err);
+                return Err(err);
+            }
+        };
+
+        let config = self.config();
+        let glossary = self.glossary();
+
+        let matched_mode = resolve_mode(&glossary, &session.active_app);
+        let behavior = resolve_mode_behavior(&config, matched_mode.as_deref());
+
+        if behavior.disabled {
+            self.set_state(AppState::Idle);
+            return Ok(PipelineRunOutcome::Skipped(
+                OrchestratorSkipReason::ModeDisabled,
+            ));
+        }
+
+        let analysis = analyze_pcm(
+            &recorded.samples,
+            recorded.sample_rate_hz,
+            config.min_duration_ms,
+            config.silence_rms_threshold,
+        );
+        if let Some(reason) = analysis.skip_reason {
+            self.set_state(AppState::Idle);
+            return Ok(PipelineRunOutcome::Skipped(OrchestratorSkipReason::Audio(
+                reason,
+            )));
+        }
+
+        self.set_state(AppState::Transcribing {
+            active_app: session.active_app.clone(),
+        });
+
+        let inference_res: JuResult<(String, Option<String>)> = {
+            let engine = self
+                .whisper_engine
+                .lock()
+                .map_err(|_| JuError::InferenceError("whisper engine lock poisoned".to_string()))?;
+            let initial_prompt = behavior.initial_prompt.as_deref();
+            match behavior.language_output {
+                LanguageOutputMode::JapaneseOnly => engine
+                    .transcribe(&recorded.samples, initial_prompt)
+                    .map(|out| (out.text, None)),
+                LanguageOutputMode::EnglishTranslationOnly => engine
+                    .translate_to_english(&recorded.samples, initial_prompt)
+                    .map(|out| (String::new(), Some(out.text))),
+                LanguageOutputMode::BilingualJaEn => {
+                    let ja = engine.transcribe(&recorded.samples, initial_prompt)?;
+                    let en = engine.translate_to_english(&recorded.samples, initial_prompt)?;
+                    Ok((ja.text, Some(en.text)))
+                }
+            }
+        };
+
+        let (raw_text, translated_text) = match inference_res {
+            Ok(texts) => texts,
+            Err(err) => {
+                self.fail_with_error(&err);
+                return Err(err);
+            }
+        };
+
+        let pipeline_out = run_pipeline(
+            &PipelineInput {
+                active_app: session.active_app.clone(),
+                raw_text: raw_text.clone(),
+                translated_text: translated_text.clone(),
+            },
+            &config,
+            &glossary,
+        );
+
+        if let Some(reason) = pipeline_out.skip_reason {
+            self.set_state(AppState::Idle);
+            return Ok(PipelineRunOutcome::Skipped(
+                OrchestratorSkipReason::Pipeline(reason),
+            ));
+        }
+
+        self.set_state(AppState::Outputting {
+            active_app: session.active_app.clone(),
+        });
+
+        let output_plan = build_output_plan(
+            &*self.clock,
+            &config,
+            &behavior,
+            &session.active_app,
+            pipeline_out.matched_mode.clone(),
+            pipeline_out.final_text.clone(),
+            translated_text.clone(),
+            analysis.metadata.clone(),
+            self.os_adapter.target_os(),
+        );
+
+        if matches!(
+            output_plan.destination,
+            OutputDestination::ActiveWindowPaste | OutputDestination::Both
+        ) {
+            if let Err(err) = paste_with_optional_restore(
+                Arc::clone(&self.os_adapter),
+                &*self.delay_scheduler,
+                &output_plan.payload.text,
+                &output_plan.paste_shortcut,
+                config.restore_clipboard,
+                config.clipboard_restore_delay_ms,
+            ) {
+                self.fail_with_error(&err);
+                return Err(err);
+            }
+        }
+
+        if matches!(
+            output_plan.destination,
+            OutputDestination::HttpEndpoint | OutputDestination::Both
+        ) {
+            self.dispatch_http_async(
+                output_plan.endpoint_url.clone(),
+                config.allow_external_endpoints,
+                output_plan.payload.clone(),
+            );
+        }
+
+        let seq = self.record_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let record = TranscriptionRecord {
+            id: format!("rec-{}-{seq}", self.clock.now_ms()),
+            timestamp: self.clock.now_iso(),
+            active_app: session.active_app,
+            matched_mode: pipeline_out.matched_mode,
+            raw_text,
+            translated_text,
+            final_text: pipeline_out.final_text,
+            audio: analysis.metadata,
+        };
+
+        if let Err(err) = self.storage.append_history(record.clone()) {
+            self.fail_with_error(&err);
+            return Err(err);
+        }
+
+        self.set_state(AppState::Idle);
+        Ok(PipelineRunOutcome::Completed {
+            record: Box::new(record),
+            output_plan: Box::new(output_plan),
+        })
+    }
+
+    fn dispatch_http_async(
+        &self,
+        endpoint_url: Option<String>,
+        allow_external: bool,
+        payload: ju_core::features::routing::model::EndpointPayload,
+    ) {
+        let Some(url) = endpoint_url else {
+            set_last_error(
+                &self.last_error,
+                "output error: endpoint_url is not configured for HTTP output".to_string(),
+            );
+            return;
+        };
+
+        let handle = self
+            .runtime_handle
+            .clone()
+            .or_else(|| tokio::runtime::Handle::try_current().ok());
+
+        let Some(rt) = handle else {
+            set_last_error(
+                &self.last_error,
+                "output error: no Tokio runtime available for HTTP endpoint delivery".to_string(),
+            );
+            return;
+        };
+
+        let client = Arc::clone(&self.endpoint_client);
+        let last_error = Arc::clone(&self.last_error);
+        let join_handle = rt.spawn(async move {
+            if let Err(err) = client.post_payload(&url, allow_external, &payload).await {
+                set_last_error(&last_error, err.to_string());
+            }
+        });
+
+        if let Ok(mut pending) = self.pending_http_tasks.lock() {
+            pending.retain(|task| !task.is_finished());
+            pending.push(join_handle);
+        }
+    }
+
+    /// Awaits all pending background HTTP endpoint tasks (for deterministic testing and shutdown).
+    pub async fn flush_pending_http(&self) {
+        let handles = match self.pending_http_tasks.lock() {
+            Ok(mut guard) => std::mem::take(&mut *guard),
+            Err(poisoned) => std::mem::take(&mut *poisoned.into_inner()),
+        };
+        for handle in handles {
+            let _ = handle.await;
+        }
+    }
+}
