@@ -143,6 +143,16 @@ impl Orchestrator {
         })
     }
 
+    fn notify_state_listeners(&self, state: AppState) {
+        let listeners = match self.state_listeners.lock() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        };
+        for listener in listeners {
+            listener(state.clone());
+        }
+    }
+
     fn set_state(&self, next: AppState) {
         {
             match self.state.lock() {
@@ -150,13 +160,7 @@ impl Orchestrator {
                 Err(poisoned) => *poisoned.into_inner() = next.clone(),
             }
         }
-        let listeners = match self.state_listeners.lock() {
-            Ok(guard) => guard.clone(),
-            Err(poisoned) => poisoned.into_inner().clone(),
-        };
-        for listener in listeners {
-            listener(next.clone());
-        }
+        self.notify_state_listeners(next);
     }
 
     fn fail_with_error(&self, err: &JuError) {
@@ -330,7 +334,13 @@ impl Orchestrator {
 
         match action {
             Some(HotkeyAction::StartRecording) => {
-                self.start_recording()?;
+                if let Err(err) = self.start_recording() {
+                    match self.hotkey_adapter.lock() {
+                        Ok(mut adapter) => adapter.reset(),
+                        Err(poisoned) => poisoned.into_inner().reset(),
+                    }
+                    return Err(err);
+                }
                 Ok(None)
             }
             Some(HotkeyAction::StopRecording) => self.stop_recording_and_process().map(Some),
@@ -399,11 +409,24 @@ impl Orchestrator {
         }?;
 
         let elapsed_ms = self.clock.now_ms().saturating_sub(session.started_at_ms);
-        self.set_state(AppState::Recording {
-            active_app: session.active_app,
-            started_at_ms: session.started_at_ms,
-            elapsed_ms,
-        });
+        let updated_state = {
+            let mut guard = match self.state.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            match &mut *guard {
+                AppState::Recording {
+                    started_at_ms,
+                    elapsed_ms: state_elapsed_ms,
+                    ..
+                } if *started_at_ms == session.started_at_ms => {
+                    *state_elapsed_ms = elapsed_ms;
+                    Some(guard.clone())
+                }
+                _ => None,
+            }
+        }?;
+        self.notify_state_listeners(updated_state);
         Some(elapsed_ms)
     }
 

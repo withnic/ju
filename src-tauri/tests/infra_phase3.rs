@@ -681,3 +681,109 @@ terms:
     assert_eq!(history.len(), 20);
     assert_eq!(history[0].active_app, "Notepad.exe");
 }
+
+#[test]
+fn hotkey_start_failure_resets_adapter_and_recovers_in_toggle_and_hold_modes() {
+    let temp = TempDir::new().expect("tempdir");
+    let model_path = create_dummy_model_file(&temp);
+    let missing_path = temp.path().join("missing.gguf");
+    let missing_str = missing_path.to_string_lossy().into_owned();
+
+    let os = Arc::new(MockOsAdapter::new(TargetOs::Windows, "Code.exe"));
+    let scheduler = Arc::new(ManualDelayScheduler::new());
+    let audio = Arc::new(Mutex::new(MockAudioCapture::new(
+        vec![],
+        voiced_pcm_500ms(),
+        TARGET_SAMPLE_RATE_HZ,
+    )));
+    let mut mock_whisper = MockWhisperEngine::new("テスト復帰。", "Recovery test.");
+    mock_whisper.load_model(&model_path).expect("load model");
+    let whisper = Arc::new(Mutex::new(mock_whisper));
+    let endpoint = Arc::new(MockEndpointClient::new());
+    let clock = Arc::new(AdvancingClock::new(20_000));
+
+    let config = AppConfig {
+        trigger_mode: RecordingTriggerMode::Toggle,
+        ..AppConfig::default()
+    };
+
+    let orchestrator = build_orchestrator(
+        &temp,
+        config,
+        VoiceGlossary::default(),
+        TestInfraDeps {
+            audio,
+            whisper,
+            os_adapter: os,
+            endpoint_client: endpoint,
+            delay_scheduler: scheduler,
+            clock,
+            runtime_handle: None,
+        },
+    );
+
+    assert_eq!(orchestrator.poll_recording_elapsed(), None);
+
+    // 1. Toggle mode: fail while in Error state, clear error, then record normally.
+    assert!(orchestrator.load_model(&missing_str).is_err());
+    assert!(matches!(orchestrator.state(), AppState::Error { .. }));
+    assert_eq!(orchestrator.poll_recording_elapsed(), None);
+    assert!(matches!(orchestrator.state(), AppState::Error { .. }));
+
+    let err = orchestrator
+        .handle_hotkey_event(HotkeyKeyEvent::Pressed)
+        .expect_err("cannot start recording in Error state");
+    assert!(matches!(err, JuError::AudioError(_)));
+
+    orchestrator.clear_error();
+    assert_eq!(orchestrator.state(), AppState::Idle);
+
+    assert!(orchestrator
+        .handle_hotkey_event(HotkeyKeyEvent::Pressed)
+        .expect("toggle start after recovery")
+        .is_none());
+    assert!(matches!(orchestrator.state(), AppState::Recording { .. }));
+    assert!(orchestrator
+        .handle_hotkey_event(HotkeyKeyEvent::Released)
+        .expect("toggle ignores release")
+        .is_none());
+    let toggle_outcome = orchestrator
+        .handle_hotkey_event(HotkeyKeyEvent::Pressed)
+        .expect("toggle stop")
+        .expect("completed toggle outcome");
+    assert!(matches!(
+        toggle_outcome,
+        PipelineRunOutcome::Completed { .. }
+    ));
+    assert_eq!(orchestrator.state(), AppState::Idle);
+
+    // 2. Hold mode: fail while in Error state, clear error, then record normally.
+    let mut hold_cfg = orchestrator.config();
+    hold_cfg.trigger_mode = RecordingTriggerMode::Hold;
+    orchestrator
+        .update_config(hold_cfg)
+        .expect("switch to Hold mode");
+
+    assert!(orchestrator.load_model(&missing_str).is_err());
+    assert!(matches!(orchestrator.state(), AppState::Error { .. }));
+
+    let err = orchestrator
+        .handle_hotkey_event(HotkeyKeyEvent::Pressed)
+        .expect_err("cannot start recording in Error state");
+    assert!(matches!(err, JuError::AudioError(_)));
+
+    orchestrator.clear_error();
+    assert_eq!(orchestrator.state(), AppState::Idle);
+
+    assert!(orchestrator
+        .handle_hotkey_event(HotkeyKeyEvent::Pressed)
+        .expect("hold start after recovery")
+        .is_none());
+    assert!(matches!(orchestrator.state(), AppState::Recording { .. }));
+    let hold_outcome = orchestrator
+        .handle_hotkey_event(HotkeyKeyEvent::Released)
+        .expect("hold stop")
+        .expect("completed hold outcome");
+    assert!(matches!(hold_outcome, PipelineRunOutcome::Completed { .. }));
+    assert_eq!(orchestrator.state(), AppState::Idle);
+}
