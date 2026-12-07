@@ -1,0 +1,7 @@
+[package]
+name = "ju"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+ju-core = { path = "../crates/ju-core" }

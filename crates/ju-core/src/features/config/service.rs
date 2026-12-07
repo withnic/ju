@@ -1,0 +1,381 @@
+use std::collections::HashSet;
+
+use url::{Host, Url};
+
+use crate::features::config::model::{AppConfig, ModeBehavior};
+use crate::shared::error::{JuError, JuResult};
+
+pub const MIN_DURATION_MS_LOWER: u64 = 50;
+pub const MIN_DURATION_MS_UPPER: u64 = 10_000;
+pub const SILENCE_RMS_MIN: f32 = 0.0;
+pub const SILENCE_RMS_MAX: f32 = 1.0;
+pub const CLIPBOARD_RESTORE_DELAY_MAX_MS: u64 = 5_000;
+
+/// Performs lexical safety validation on a user-supplied file path.
+///
+/// Rejects NUL bytes and `..` path traversal segments across `/` and `\` separators.
+pub fn validate_path_lexical(path: &str, field_name: &str) -> JuResult<()> {
+    if path.contains('\0') {
+        return Err(JuError::ValidationError(format!(
+            "{field_name} must not contain NUL bytes"
+        )));
+    }
+    if path.split(['/', '\\']).any(|segment| segment == "..") {
+        return Err(JuError::ValidationError(format!(
+            "{field_name} must not contain '..' path traversal segments"
+        )));
+    }
+    Ok(())
+}
+
+/// Validates an HTTP endpoint URL against scheme, userinfo, and loopback policies.
+pub fn validate_endpoint_url(raw_url: &str, allow_external: bool) -> JuResult<()> {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        return Err(JuError::ValidationError(
+            "endpoint_url must not be empty".to_string(),
+        ));
+    }
+
+    let parsed = Url::parse(trimmed)
+        .map_err(|err| JuError::ValidationError(format!("invalid endpoint_url: {err}")))?;
+
+    match parsed.scheme() {
+        "http" | "https" => {}
+        scheme => {
+            return Err(JuError::ValidationError(format!(
+                "endpoint_url scheme '{scheme}' is not allowed; only http and https are permitted"
+            )));
+        }
+    }
+
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(JuError::ValidationError(
+            "endpoint_url must not contain userinfo credentials".to_string(),
+        ));
+    }
+
+    let host = parsed.host().ok_or_else(|| {
+        JuError::ValidationError("endpoint_url must include a valid host".to_string())
+    })?;
+
+    if !allow_external {
+        let is_loopback = match host {
+            Host::Domain(domain) => domain.eq_ignore_ascii_case("localhost"),
+            Host::Ipv4(ipv4) => ipv4.is_loopback(),
+            Host::Ipv6(ipv6) => ipv6.is_loopback(),
+        };
+        if !is_loopback {
+            return Err(JuError::ValidationError(
+                "external endpoint_url is disallowed when allow_external_endpoints is false"
+                    .to_string(),
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+/// Validates all fields of [`AppConfig`] according to domain bounds and security rules.
+pub fn validate_config(config: &AppConfig) -> JuResult<()> {
+    if !(MIN_DURATION_MS_LOWER..=MIN_DURATION_MS_UPPER).contains(&config.min_duration_ms) {
+        return Err(JuError::ValidationError(format!(
+            "min_duration_ms must be within {MIN_DURATION_MS_LOWER}..={MIN_DURATION_MS_UPPER}"
+        )));
+    }
+
+    if !config.silence_rms_threshold.is_finite()
+        || !(SILENCE_RMS_MIN..=SILENCE_RMS_MAX).contains(&config.silence_rms_threshold)
+    {
+        return Err(JuError::ValidationError(format!(
+            "silence_rms_threshold must be a finite value within {SILENCE_RMS_MIN}..={SILENCE_RMS_MAX}"
+        )));
+    }
+
+    if config.clipboard_restore_delay_ms > CLIPBOARD_RESTORE_DELAY_MAX_MS {
+        return Err(JuError::ValidationError(format!(
+            "clipboard_restore_delay_ms must be <= {CLIPBOARD_RESTORE_DELAY_MAX_MS}"
+        )));
+    }
+
+    if config.hotkey.trim().is_empty() {
+        return Err(JuError::ValidationError(
+            "hotkey must not be empty".to_string(),
+        ));
+    }
+
+    validate_path_lexical(&config.model_path, "model_path")?;
+    validate_path_lexical(&config.glossary_path, "glossary_path")?;
+
+    if let Some(default_url) = &config.default_endpoint_url {
+        validate_endpoint_url(default_url, config.allow_external_endpoints)?;
+    }
+
+    let mut seen_modes = HashSet::new();
+    for behavior in &config.mode_behaviors {
+        let trimmed_name = behavior.mode_name.trim();
+        if trimmed_name.is_empty() {
+            return Err(JuError::ValidationError(
+                "mode_behaviors[].mode_name must not be empty".to_string(),
+            ));
+        }
+        if !seen_modes.insert(trimmed_name) {
+            return Err(JuError::ValidationError(format!(
+                "duplicate mode_name in mode_behaviors: '{trimmed_name}'"
+            )));
+        }
+        if let Some(url) = &behavior.endpoint_url {
+            validate_endpoint_url(url, config.allow_external_endpoints)?;
+        }
+    }
+
+    Ok(())
+}
+
+/// Resolves the effective [`ModeBehavior`] for an optional matched mode name.
+///
+/// Falls back to safe defaults inheriting `default_output_destination` and
+/// `default_endpoint_url` from [`AppConfig`] when no mode matches.
+pub fn resolve_mode_behavior(config: &AppConfig, matched_mode: Option<&str>) -> ModeBehavior {
+    if let Some(mode_name) = matched_mode {
+        let target = mode_name.trim();
+        if let Some(found) = config
+            .mode_behaviors
+            .iter()
+            .find(|behavior| behavior.mode_name.trim() == target)
+        {
+            return found.clone();
+        }
+    }
+
+    ModeBehavior {
+        output_destination: config.default_output_destination.clone(),
+        endpoint_url: config.default_endpoint_url.clone(),
+        ..ModeBehavior::default()
+    }
+}
+
+/// Parses a JSON string into [`AppConfig`] and validates it.
+pub fn parse_config_json(json: &str) -> JuResult<AppConfig> {
+    let config: AppConfig = serde_json::from_str(json)
+        .map_err(|err| JuError::ValidationError(format!("invalid config JSON: {err}")))?;
+    validate_config(&config)?;
+    Ok(config)
+}
+
+/// Validates and serializes [`AppConfig`] to pretty-printed JSON.
+pub fn serialize_config_json(config: &AppConfig) -> JuResult<String> {
+    validate_config(config)?;
+    serde_json::to_string_pretty(config)
+        .map_err(|err| JuError::ValidationError(format!("failed to serialize config: {err}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::features::config::model::{
+        LanguageOutputMode, OutputDestination, RecordingTriggerMode,
+    };
+
+    #[test]
+    fn default_config_is_valid_and_has_safe_defaults() {
+        let config = AppConfig::default();
+        assert_eq!(config.min_duration_ms, 250);
+        assert_eq!(config.silence_rms_threshold, 0.01);
+        assert_eq!(config.clipboard_restore_delay_ms, 150);
+        assert!(!config.startup_enabled);
+        assert!(!config.allow_external_endpoints);
+        assert_eq!(
+            config.default_output_destination,
+            OutputDestination::ActiveWindowPaste
+        );
+        assert_eq!(config.trigger_mode, RecordingTriggerMode::Hold);
+        assert!(validate_config(&config).is_ok());
+    }
+
+    #[test]
+    fn deserializing_legacy_json_uses_serde_defaults() {
+        let legacy_json = r#"{
+            "model_path": "models/custom.gguf",
+            "glossary_path": "voice-glossary.yaml",
+            "hotkey": "Ctrl+Alt+J"
+        }"#;
+
+        let parsed = parse_config_json(legacy_json).expect("legacy JSON should deserialize");
+        assert_eq!(parsed.model_path, "models/custom.gguf");
+        assert_eq!(parsed.hotkey, "Ctrl+Alt+J");
+        assert!(!parsed.startup_enabled);
+        assert_eq!(
+            parsed.default_output_destination,
+            OutputDestination::ActiveWindowPaste
+        );
+        assert_eq!(parsed.min_duration_ms, 250);
+        assert!(parsed.restore_clipboard);
+
+        let serialized = serialize_config_json(&parsed).expect("config should serialize");
+        let round_trip = parse_config_json(&serialized).expect("round-trip JSON should parse");
+        assert_eq!(round_trip, parsed);
+    }
+
+    #[test]
+    fn validates_numeric_boundaries_and_non_finite_threshold() {
+        let mut config = AppConfig {
+            min_duration_ms: 49,
+            ..AppConfig::default()
+        };
+        assert!(matches!(
+            validate_config(&config),
+            Err(JuError::ValidationError(_))
+        ));
+
+        config.min_duration_ms = 10_001;
+        assert!(matches!(
+            validate_config(&config),
+            Err(JuError::ValidationError(_))
+        ));
+
+        config.min_duration_ms = 250;
+        config.silence_rms_threshold = f32::NAN;
+        assert!(matches!(
+            validate_config(&config),
+            Err(JuError::ValidationError(_))
+        ));
+
+        config.silence_rms_threshold = f32::INFINITY;
+        assert!(matches!(
+            validate_config(&config),
+            Err(JuError::ValidationError(_))
+        ));
+
+        config.silence_rms_threshold = 1.1;
+        assert!(matches!(
+            validate_config(&config),
+            Err(JuError::ValidationError(_))
+        ));
+
+        config.silence_rms_threshold = 0.01;
+        config.clipboard_restore_delay_ms = 5_001;
+        assert!(matches!(
+            validate_config(&config),
+            Err(JuError::ValidationError(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_empty_hotkey_and_empty_or_duplicate_mode_names() {
+        let mut config = AppConfig {
+            hotkey: "   ".to_string(),
+            ..AppConfig::default()
+        };
+        assert!(matches!(
+            validate_config(&config),
+            Err(JuError::ValidationError(_))
+        ));
+
+        config.hotkey = "Alt+Space".to_string();
+        config.mode_behaviors.push(ModeBehavior {
+            mode_name: "  ".to_string(),
+            ..ModeBehavior::default()
+        });
+        assert!(matches!(
+            validate_config(&config),
+            Err(JuError::ValidationError(_))
+        ));
+
+        config.mode_behaviors = vec![
+            ModeBehavior {
+                mode_name: "プログラミング".to_string(),
+                ..ModeBehavior::default()
+            },
+            ModeBehavior {
+                mode_name: "プログラミング".to_string(),
+                language_output: LanguageOutputMode::BilingualJaEn,
+                ..ModeBehavior::default()
+            },
+        ];
+        assert!(matches!(
+            validate_config(&config),
+            Err(JuError::ValidationError(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_unsafe_paths_with_nul_or_parent_traversal() {
+        let mut config = AppConfig {
+            model_path: "../secret/model.gguf".to_string(),
+            ..AppConfig::default()
+        };
+        assert!(matches!(
+            validate_config(&config),
+            Err(JuError::ValidationError(_))
+        ));
+
+        config.model_path = r"models\..\model.gguf".to_string();
+        assert!(matches!(
+            validate_config(&config),
+            Err(JuError::ValidationError(_))
+        ));
+
+        config.model_path = "models/custom.gguf".to_string();
+        config.glossary_path = "glossary\0.yaml".to_string();
+        assert!(matches!(
+            validate_config(&config),
+            Err(JuError::ValidationError(_))
+        ));
+
+        config.glossary_path = "C:\\Users\\me\\voice-glossary.yaml".to_string();
+        assert!(validate_config(&config).is_ok());
+    }
+
+    #[test]
+    fn validates_endpoint_urls_and_prevents_ssrf_spoofing() {
+        assert!(validate_endpoint_url("http://127.0.0.1:8080/hook", false).is_ok());
+        assert!(validate_endpoint_url("http://localhost:3000/events", false).is_ok());
+        assert!(validate_endpoint_url("https://[::1]:8443/api", false).is_ok());
+
+        // Non-HTTP schemes
+        assert!(validate_endpoint_url("file:///etc/passwd", false).is_err());
+        assert!(validate_endpoint_url("javascript:alert(1)", false).is_err());
+
+        // Userinfo credentials
+        let userinfo_ip_url = concat!("http://example_user:", "example_pass@127.0.0.1:8080/hook");
+        assert!(validate_endpoint_url(userinfo_ip_url, false).is_err());
+        assert!(validate_endpoint_url("http://example_user@localhost/hook", false).is_err());
+
+        // Host spoofing and external domains when allow_external_endpoints is false
+        assert!(validate_endpoint_url("http://127.0.0.1.evil.com/hook", false).is_err());
+        assert!(validate_endpoint_url("https://api.example.com/hook", false).is_err());
+
+        // External domains permitted only when allow_external_endpoints is true
+        assert!(validate_endpoint_url("https://api.example.com/hook", true).is_ok());
+    }
+
+    #[test]
+    fn resolve_mode_behavior_falls_back_to_config_defaults() {
+        let config = AppConfig {
+            default_output_destination: OutputDestination::Both,
+            default_endpoint_url: Some("http://127.0.0.1:9000/ingest".to_string()),
+            mode_behaviors: vec![ModeBehavior {
+                mode_name: "翻訳".to_string(),
+                language_output: LanguageOutputMode::EnglishTranslationOnly,
+                ..ModeBehavior::default()
+            }],
+            ..AppConfig::default()
+        };
+
+        let matched = resolve_mode_behavior(&config, Some("翻訳"));
+        assert_eq!(
+            matched.language_output,
+            LanguageOutputMode::EnglishTranslationOnly
+        );
+
+        let fallback = resolve_mode_behavior(&config, None);
+        assert_eq!(fallback.language_output, LanguageOutputMode::JapaneseOnly);
+        assert_eq!(fallback.output_destination, OutputDestination::Both);
+        assert_eq!(
+            fallback.endpoint_url.as_deref(),
+            Some("http://127.0.0.1:9000/ingest")
+        );
+        assert!(!fallback.disabled);
+    }
+}
