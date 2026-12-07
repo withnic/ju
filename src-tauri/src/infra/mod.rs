@@ -1,2 +1,6 @@
-//! Infrastructure layer adapters (storage, audio capture, Whisper engine, OS/HTTP adapters).
-//! Concrete implementations will be added in Phase 2 and Phase 3.
+//! Infrastructure layer adapters (storage, glossary watcher, audio capture, Whisper engine).
+
+pub mod audio_capture;
+pub mod glossary_watcher;
+pub mod storage;
+pub mod whisper_engine;

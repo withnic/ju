@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use url::{Host, Url};
 
-use crate::features::config::model::{AppConfig, ModeBehavior};
+use crate::features::config::model::{AppConfig, ModeBehavior, TranscriptionRecord};
 use crate::shared::error::{JuError, JuResult};
 
 pub const MIN_DURATION_MS_LOWER: u64 = 50;
@@ -10,6 +10,7 @@ pub const MIN_DURATION_MS_UPPER: u64 = 10_000;
 pub const SILENCE_RMS_MIN: f32 = 0.0;
 pub const SILENCE_RMS_MAX: f32 = 1.0;
 pub const CLIPBOARD_RESTORE_DELAY_MAX_MS: u64 = 5_000;
+pub const MAX_HISTORY_RECORDS: usize = 20;
 
 fn strip_windows_drive_prefix(segment: &str) -> &str {
     let bytes = segment.as_bytes();
@@ -185,6 +186,28 @@ pub fn serialize_config_json(config: &AppConfig) -> JuResult<String> {
     validate_config(config)?;
     serde_json::to_string_pretty(config)
         .map_err(|err| JuError::ValidationError(format!("failed to serialize config: {err}")))
+}
+
+/// Inserts a [`TranscriptionRecord`] at the front (newest-first) and truncates
+/// the history buffer to [`MAX_HISTORY_RECORDS`].
+pub fn push_history_record(history: &mut Vec<TranscriptionRecord>, record: TranscriptionRecord) {
+    history.insert(0, record);
+    history.truncate(MAX_HISTORY_RECORDS);
+}
+
+/// Parses a JSON string into a newest-first history list capped at [`MAX_HISTORY_RECORDS`].
+pub fn parse_history_json(json: &str) -> JuResult<Vec<TranscriptionRecord>> {
+    let mut records: Vec<TranscriptionRecord> = serde_json::from_str(json)
+        .map_err(|err| JuError::ValidationError(format!("invalid history JSON: {err}")))?;
+    records.truncate(MAX_HISTORY_RECORDS);
+    Ok(records)
+}
+
+/// Serializes at most [`MAX_HISTORY_RECORDS`] history records to pretty-printed JSON.
+pub fn serialize_history_json(records: &[TranscriptionRecord]) -> JuResult<String> {
+    let capped = &records[..records.len().min(MAX_HISTORY_RECORDS)];
+    serde_json::to_string_pretty(capped)
+        .map_err(|err| JuError::ValidationError(format!("failed to serialize history: {err}")))
 }
 
 #[cfg(test)]
@@ -493,5 +516,47 @@ mod tests {
             Some("http://127.0.0.1:9000/ingest")
         );
         assert!(!fallback.disabled);
+    }
+
+    fn make_record(idx: usize) -> TranscriptionRecord {
+        use crate::features::audio::model::AudioMetadata;
+        TranscriptionRecord {
+            id: format!("rec-{idx}"),
+            timestamp: format!("2026-12-07T00:00:{idx:02}Z"),
+            active_app: "Code.exe".to_string(),
+            matched_mode: Some("プログラミング".to_string()),
+            raw_text: format!("raw {idx}"),
+            translated_text: None,
+            final_text: format!("final {idx}"),
+            audio: AudioMetadata {
+                duration_ms: 500,
+                rms_db: -20.0,
+                normalized_volume: 0.66,
+                estimated_emotion: "neutral".to_string(),
+            },
+        }
+    }
+
+    #[test]
+    fn push_history_record_keeps_newest_first_up_to_max_20() {
+        let mut history = Vec::new();
+        for idx in 1..=21 {
+            push_history_record(&mut history, make_record(idx));
+        }
+
+        assert_eq!(history.len(), MAX_HISTORY_RECORDS);
+        assert_eq!(history[0].id, "rec-21");
+        assert_eq!(history[19].id, "rec-2");
+    }
+
+    #[test]
+    fn history_json_round_trip_and_truncates_to_20() {
+        let records: Vec<TranscriptionRecord> = (1..=25).map(make_record).collect();
+        let json = serialize_history_json(&records).expect("history should serialize");
+        let parsed = parse_history_json(&json).expect("history should parse");
+
+        assert_eq!(parsed.len(), MAX_HISTORY_RECORDS);
+        assert_eq!(parsed[0].id, "rec-1");
+        assert_eq!(parsed[19].id, "rec-20");
     }
 }
