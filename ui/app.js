@@ -257,8 +257,8 @@
         )
       );
 
-      const templateInput = document.createElement("input");
-      templateInput.type = "text";
+      const templateInput = document.createElement("textarea");
+      templateInput.rows = 2;
       templateInput.value = mode.bilingual_template || "{ja}\n{en}";
       templateInput.addEventListener("input", function () {
         mode.bilingual_template = templateInput.value;

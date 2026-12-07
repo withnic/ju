@@ -1,5 +1,5 @@
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -80,11 +80,35 @@ impl HotkeyReloader for MockHotkeyReloader {
 
 struct MockGlossaryReloader {
     yaml: String,
+    stop_calls: AtomicUsize,
+}
+
+impl MockGlossaryReloader {
+    fn new(yaml: String) -> Self {
+        Self {
+            yaml,
+            stop_calls: AtomicUsize::new(0),
+        }
+    }
+
+    fn stop_count(&self) -> usize {
+        self.stop_calls.load(Ordering::SeqCst)
+    }
 }
 
 impl GlossaryReloader for MockGlossaryReloader {
-    fn reload_glossary_path(&self, _path: &str) -> JuResult<VoiceGlossary> {
+    fn reload_glossary_path(&self, path: &str) -> JuResult<VoiceGlossary> {
+        if path == "broken.yaml" {
+            return Err(JuError::GlossaryParseError(
+                "simulated glossary parse error".to_string(),
+            ));
+        }
         parse_glossary_yaml(&self.yaml)
+    }
+
+    fn stop_watching(&self) -> JuResult<()> {
+        self.stop_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(())
     }
 }
 
@@ -109,19 +133,35 @@ struct TestHarness {
     delay_scheduler: Arc<ManualDelayScheduler>,
     clock: Arc<SteppingClock>,
     hotkey_reloader: Arc<MockHotkeyReloader>,
+    glossary_reloader: Arc<MockGlossaryReloader>,
     whisper_engine: Arc<Mutex<MockWhisperEngine>>,
 }
 
-fn build_harness(
-    temp_dir: &TempDir,
+struct HarnessOptions<'a> {
     target_os: TargetOs,
-    active_app: &str,
+    active_app: &'a str,
     samples: Vec<f32>,
-    transcribe_text: &str,
-    translate_text: &str,
+    transcribe_text: &'a str,
+    translate_text: &'a str,
     runtime_handle: Option<tokio::runtime::Handle>,
     home_dirs: Vec<String>,
-) -> TestHarness {
+}
+
+impl Default for HarnessOptions<'_> {
+    fn default() -> Self {
+        Self {
+            target_os: TargetOs::Windows,
+            active_app: "Code.exe",
+            samples: voiced_pcm_500ms(),
+            transcribe_text: "テスト",
+            translate_text: "test",
+            runtime_handle: None,
+            home_dirs: Vec::new(),
+        }
+    }
+}
+
+fn build_harness(temp_dir: &TempDir, options: HarnessOptions<'_>) -> TestHarness {
     let storage = AppStorage::new(temp_dir.path().join("appdata")).expect("init storage");
     let config = storage.load_or_init_config().expect("init config");
     let devices = vec![
@@ -136,14 +176,14 @@ fn build_harness(
     ];
     let audio_capture = Arc::new(Mutex::new(MockAudioCapture::new(
         devices,
-        samples,
+        options.samples,
         TARGET_SAMPLE_RATE_HZ,
     )));
     let whisper_engine = Arc::new(Mutex::new(MockWhisperEngine::new(
-        transcribe_text,
-        translate_text,
+        options.transcribe_text,
+        options.translate_text,
     )));
-    let os_adapter = Arc::new(MockOsAdapter::new(target_os, active_app));
+    let os_adapter = Arc::new(MockOsAdapter::new(options.target_os, options.active_app));
     let endpoint_client = Arc::new(MockEndpointClient::new());
     let delay_scheduler = Arc::new(ManualDelayScheduler::new());
     let clock = Arc::new(SteppingClock::new(1_000));
@@ -159,7 +199,7 @@ fn build_harness(
             endpoint_client.clone(),
             delay_scheduler.clone(),
             clock.clone(),
-            runtime_handle,
+            options.runtime_handle,
         )
         .expect("orchestrator init"),
     );
@@ -176,16 +216,17 @@ app_modes:
   "プログラミング": ["Code.exe", "WindowsTerminal.exe"]
 "#
     .to_string();
-    let glossary_reloader = Arc::new(MockGlossaryReloader {
-        yaml: glossary_yaml,
-    });
+    let glossary_reloader = Arc::new(MockGlossaryReloader::new(glossary_yaml));
 
     let controller = AppController::new(
         Arc::clone(&orchestrator),
         PathBuf::from(r"C:\Program Files\ju\ju.exe"),
-        home_dirs,
+        options.home_dirs,
     )
-    .with_reloaders(Some(hotkey_reloader.clone()), Some(glossary_reloader));
+    .with_reloaders(
+        Some(hotkey_reloader.clone()),
+        Some(glossary_reloader.clone()),
+    );
 
     TestHarness {
         storage,
@@ -196,6 +237,7 @@ app_modes:
         delay_scheduler,
         clock,
         hotkey_reloader,
+        glossary_reloader,
         whisper_engine,
     }
 }
@@ -206,13 +248,11 @@ fn scenario1_japanese_only_filler_removal_glossary_and_standard_paste() {
     let model_path = create_dummy_model_file(&temp);
     let harness = build_harness(
         &temp,
-        TargetOs::Windows,
-        "Code.exe",
-        voiced_pcm_500ms(),
-        "えーと ラスト で開発します。",
-        "Developing in Rust.",
-        None,
-        vec![],
+        HarnessOptions {
+            transcribe_text: "えーと ラスト で開発します。",
+            translate_text: "Developing in Rust.",
+            ..HarnessOptions::default()
+        },
     );
 
     // Update configuration via Presentation AppController and reload model.
@@ -296,13 +336,12 @@ fn scenario2_english_translation_wsl_terminal_ctrl_shift_v_and_clipboard_restore
     let model_path = create_dummy_model_file(&temp);
     let harness = build_harness(
         &temp,
-        TargetOs::Windows,
-        "WindowsTerminal.exe",
-        voiced_pcm_500ms(),
-        "カーゴ テストを実行してください",
-        "Please run cargo test",
-        None,
-        vec![],
+        HarnessOptions {
+            active_app: "WindowsTerminal.exe",
+            transcribe_text: "カーゴ テストを実行してください",
+            translate_text: "Please run cargo test",
+            ..HarnessOptions::default()
+        },
     );
     harness
         .os_adapter
@@ -376,13 +415,12 @@ async fn scenario3_bilingual_template_and_async_http_post_with_audio_metadata() 
     let model_path = create_dummy_model_file(&temp);
     let harness = build_harness(
         &temp,
-        TargetOs::Windows,
-        "Code.exe",
-        voiced_pcm_500ms(),
-        "ラスト ビルド成功",
-        "Rust build succeeded",
-        Some(tokio::runtime::Handle::current()),
-        vec![],
+        HarnessOptions {
+            transcribe_text: "ラスト ビルド成功",
+            translate_text: "Rust build succeeded",
+            runtime_handle: Some(tokio::runtime::Handle::current()),
+            ..HarnessOptions::default()
+        },
     );
 
     let mut cfg = harness.controller.get_config();
@@ -445,13 +483,12 @@ fn scenario4_silence_short_duration_and_disabled_mode_skip() {
     let silent_pcm = vec![0.0_f32; 8_000];
     let harness_silent = build_harness(
         &temp,
-        TargetOs::Windows,
-        "Code.exe",
-        silent_pcm,
-        "無音幻覚",
-        "hallucination",
-        None,
-        vec![],
+        HarnessOptions {
+            samples: silent_pcm,
+            transcribe_text: "無音幻覚",
+            translate_text: "hallucination",
+            ..HarnessOptions::default()
+        },
     );
     let mut cfg = harness_silent.controller.get_config();
     cfg.model_path = model_path.clone();
@@ -485,13 +522,12 @@ fn scenario4_silence_short_duration_and_disabled_mode_skip() {
     let short_pcm = vec![0.3_f32; 1_600];
     let harness_short = build_harness(
         &temp_short,
-        TargetOs::Windows,
-        "Code.exe",
-        short_pcm,
-        "あ",
-        "a",
-        None,
-        vec![],
+        HarnessOptions {
+            samples: short_pcm,
+            transcribe_text: "あ",
+            translate_text: "a",
+            ..HarnessOptions::default()
+        },
     );
     let mut cfg_short = harness_short.controller.get_config();
     cfg_short.model_path = model_short;
@@ -517,13 +553,11 @@ fn scenario4_silence_short_duration_and_disabled_mode_skip() {
     let model_disabled = create_dummy_model_file(&temp_disabled);
     let harness_disabled = build_harness(
         &temp_disabled,
-        TargetOs::Windows,
-        "Code.exe",
-        voiced_pcm_500ms(),
-        "出力されない",
-        "skipped",
-        None,
-        vec![],
+        HarnessOptions {
+            transcribe_text: "出力されない",
+            translate_text: "skipped",
+            ..HarnessOptions::default()
+        },
     );
     let mut cfg_disabled = harness_disabled.controller.get_config();
     cfg_disabled.model_path = model_disabled;
@@ -569,13 +603,11 @@ fn scenario5_invalid_config_save_rejected_preserves_existing_and_startup_sync_wo
     let temp = TempDir::new().expect("tempdir");
     let harness = build_harness(
         &temp,
-        TargetOs::Windows,
-        "Code.exe",
-        voiced_pcm_500ms(),
-        "ok",
-        "ok",
-        None,
-        vec![],
+        HarnessOptions {
+            transcribe_text: "ok",
+            translate_text: "ok",
+            ..HarnessOptions::default()
+        },
     );
 
     // Save a valid baseline config with startup_enabled = true.
@@ -625,13 +657,12 @@ fn scenario6_history_20_entry_cap_and_diagnostics_masks_secrets_and_omits_transc
     let model_path = create_dummy_model_file(&temp);
     let harness = build_harness(
         &temp,
-        TargetOs::Windows,
-        "Code.exe",
-        voiced_pcm_500ms(),
-        "機密の文字起こし本文",
-        "confidential translation",
-        None,
-        vec![r"C:\Users\me".to_string(), "/home/alice".to_string()],
+        HarnessOptions {
+            transcribe_text: "機密の文字起こし本文",
+            translate_text: "confidential translation",
+            home_dirs: vec![r"C:\Users\me".to_string(), "/home/alice".to_string()],
+            ..HarnessOptions::default()
+        },
     );
 
     let mut cfg = harness.controller.get_config();
@@ -698,13 +729,11 @@ fn badge_elapsed_seconds_and_macos_accessibility_guidance_without_real_time_wait
     let temp = TempDir::new().expect("tempdir");
     let harness = build_harness(
         &temp,
-        TargetOs::MacOs,
-        "Terminal",
-        voiced_pcm_500ms(),
-        "テスト",
-        "test",
-        None,
-        vec![],
+        HarnessOptions {
+            target_os: TargetOs::MacOs,
+            active_app: "Terminal",
+            ..HarnessOptions::default()
+        },
     );
 
     // Idle state badge.
@@ -752,4 +781,68 @@ fn badge_elapsed_seconds_and_macos_accessibility_guidance_without_real_time_wait
     );
     assert_eq!(transcribing_vm.kind, "transcribing");
     assert_eq!(transcribing_vm.label, "認識中");
+}
+
+#[test]
+fn glossary_clear_stops_watcher_broken_glossary_preserves_config_and_empty_model_records_error() {
+    let temp = TempDir::new().expect("tempdir");
+    let harness = build_harness(&temp, HarnessOptions::default());
+
+    // 1. Save valid glossary path and verify summary is populated.
+    let mut active_cfg = harness.controller.get_config();
+    active_cfg.glossary_path = "voice-glossary.yaml".to_string();
+    harness
+        .controller
+        .save_config(active_cfg.clone())
+        .expect("save valid glossary");
+    let summary = harness.controller.get_glossary_summary();
+    assert_eq!(summary.term_count, 1);
+    assert_eq!(summary.modes.len(), 1);
+    assert_eq!(harness.glossary_reloader.stop_count(), 0);
+
+    // 2. Saving a broken glossary path must fail before persisting config.json.
+    let mut broken_cfg = active_cfg.clone();
+    broken_cfg.glossary_path = "broken.yaml".to_string();
+    broken_cfg.hotkey = "Ctrl+Alt+Z".to_string();
+    let broken_err = harness
+        .controller
+        .save_config(broken_cfg)
+        .expect_err("broken glossary must fail");
+    assert!(matches!(broken_err, JuError::GlossaryParseError(_)));
+    assert_eq!(harness.controller.get_config(), active_cfg);
+    assert_eq!(
+        harness.storage.load_or_init_config().expect("persisted"),
+        active_cfg
+    );
+    assert!(harness
+        .controller
+        .get_status()
+        .last_error
+        .as_deref()
+        .is_some_and(|e| e.contains("simulated glossary parse error")));
+
+    // 3. Clearing glossary_path to empty stops the previous watcher and resets glossary.
+    let mut cleared_cfg = active_cfg;
+    cleared_cfg.glossary_path = String::new();
+    harness
+        .controller
+        .save_config(cleared_cfg)
+        .expect("clear glossary path");
+    assert_eq!(harness.glossary_reloader.stop_count(), 1);
+    let cleared_summary = harness.controller.get_glossary_summary();
+    assert_eq!(cleared_summary.term_count, 0);
+    assert!(cleared_summary.modes.is_empty());
+
+    // 4. Reloading model with empty model_path records an error in status.
+    let model_err = harness
+        .controller
+        .reload_model()
+        .expect_err("empty model_path must fail");
+    assert!(matches!(model_err, JuError::ValidationError(_)));
+    assert!(harness
+        .controller
+        .get_status()
+        .last_error
+        .as_deref()
+        .is_some_and(|e| e.contains("model_path is empty")));
 }

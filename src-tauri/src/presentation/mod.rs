@@ -63,15 +63,19 @@ fn replace_case_insensitive_path_prefix(haystack: &str, needle: &str, replacemen
         let next_char = haystack[end..].chars().next();
         let at_boundary = matches!(
             next_char,
-            None | Some('/' | '\\' | ' ' | '"' | '\'' | ')' | ']')
+            None | Some(
+                '/' | '\\' | ' ' | '"' | '\'' | ')' | ']' | ',' | ';' | ':' | '\t' | '\n' | '\r'
+            )
         );
         if at_boundary {
             out.push_str(&haystack[cursor..start]);
             out.push_str(replacement);
             cursor = end;
         } else {
-            out.push_str(&haystack[cursor..=start]);
-            cursor = start + 1;
+            let step = haystack[start..].chars().next().map_or(1, char::len_utf8);
+            let next_cursor = start + step;
+            out.push_str(&haystack[cursor..next_cursor]);
+            cursor = next_cursor;
         }
     }
     out.push_str(&haystack[cursor..]);
@@ -226,5 +230,16 @@ mod tests {
         assert!(!masked.contains("carol"));
         assert!(masked.contains("~/data.yaml"));
         assert!(masked.contains("~\\m.gguf"));
+    }
+
+    #[test]
+    fn masks_prefix_at_punctuation_boundaries_and_handles_multibyte_safely() {
+        let homes = vec![r"D:\custom\me".to_string(), "あ".to_string()];
+        let input = r"path=D:\custom\me,next=D:\custom\me2;end=D:\custom\me:line あい";
+        let masked = mask_sensitive_text(input, &homes);
+        assert!(masked.contains("path=~,"));
+        assert!(masked.contains(r"next=D:\custom\me2;"));
+        assert!(masked.contains("end=~:line"));
+        assert!(masked.contains("あい"));
     }
 }

@@ -23,9 +23,10 @@ pub trait HotkeyReloader: Send + Sync {
     fn register_hotkey(&self, spec: &str) -> JuResult<()>;
 }
 
-/// Hook for reloading or switching the watched `voice-glossary.yaml` path.
+/// Hook for reloading, switching, or stopping the watched `voice-glossary.yaml` path.
 pub trait GlossaryReloader: Send + Sync {
     fn reload_glossary_path(&self, path: &str) -> JuResult<VoiceGlossary>;
+    fn stop_watching(&self) -> JuResult<()>;
 }
 
 /// Summary of a single application mode defined in `voice-glossary.yaml`.
@@ -116,6 +117,23 @@ impl AppController {
         parse_hotkey_spec(&new_config.hotkey)?;
 
         let prev = self.orchestrator.config();
+        let glossary_changed = new_config.glossary_path != prev.glossary_path;
+        let pending_glossary = if glossary_changed && !new_config.glossary_path.trim().is_empty() {
+            if let Some(reloader) = &self.glossary_reloader {
+                match reloader.reload_glossary_path(&new_config.glossary_path) {
+                    Ok(glossary) => Some(glossary),
+                    Err(err) => {
+                        self.orchestrator
+                            .record_error(mask_sensitive_text(&err.to_string(), &self.home_dirs));
+                        return Err(err);
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
 
         if new_config.startup_enabled != prev.startup_enabled {
             self.orchestrator
@@ -134,18 +152,18 @@ impl AppController {
             }
         }
 
-        if new_config.glossary_path != prev.glossary_path {
+        if glossary_changed {
             if new_config.glossary_path.trim().is_empty() {
-                self.orchestrator.update_glossary(VoiceGlossary::default());
-            } else if let Some(reloader) = &self.glossary_reloader {
-                match reloader.reload_glossary_path(&new_config.glossary_path) {
-                    Ok(glossary) => self.orchestrator.update_glossary(glossary),
-                    Err(err) => {
+                if let Some(reloader) = &self.glossary_reloader {
+                    if let Err(err) = reloader.stop_watching() {
                         self.orchestrator
                             .record_error(mask_sensitive_text(&err.to_string(), &self.home_dirs));
                         return Err(err);
                     }
                 }
+                self.orchestrator.update_glossary(VoiceGlossary::default());
+            } else if let Some(glossary) = pending_glossary {
+                self.orchestrator.update_glossary(glossary);
             }
         }
 
@@ -156,9 +174,9 @@ impl AppController {
     pub fn reload_model(&self) -> JuResult<ReloadModelResult> {
         let model_path = self.orchestrator.config().model_path;
         if model_path.trim().is_empty() {
-            return Err(JuError::ValidationError(
-                "model_path is empty; specify a GGUF file before reloading".to_string(),
-            ));
+            let msg = "model_path is empty; specify a GGUF file before reloading".to_string();
+            self.orchestrator.record_error(msg.clone());
+            return Err(JuError::ValidationError(msg));
         }
 
         let already_loaded_same = self

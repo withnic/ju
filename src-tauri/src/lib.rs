@@ -112,6 +112,15 @@ impl GlossaryReloader for TauriGlossaryReloader {
     fn reload_glossary_path(&self, path: &str) -> JuResult<VoiceGlossary> {
         self.start_watching(path)
     }
+
+    fn stop_watching(&self) -> JuResult<()> {
+        let mut guard = self
+            .watcher
+            .lock()
+            .map_err(|_| JuError::OutputError("glossary watcher slot lock poisoned".to_string()))?;
+        *guard = None;
+        Ok(())
+    }
 }
 
 fn spawn_hotkey_event_listener(orchestrator: Arc<Orchestrator>) {
@@ -222,9 +231,8 @@ pub fn run() -> JuResult<()> {
             });
             if let Err(err) = initial_hotkey_res {
                 startup_errors.push(err.to_string());
-            } else {
-                spawn_hotkey_event_listener(Arc::clone(&orchestrator));
             }
+            spawn_hotkey_event_listener(Arc::clone(&orchestrator));
 
             if let Some(first_err) = startup_errors.into_iter().next() {
                 orchestrator.record_error(mask_sensitive_text(&first_err, &home_dirs));

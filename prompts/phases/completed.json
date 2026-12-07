@@ -18,6 +18,12 @@
       "at": "2026-12-07T13:53:48Z",
       "source": "run",
       "run_id": "20261207T131400Z-90d2780e28f28076"
+    },
+    "04_presentation_tauri_e2e": {
+      "status": "completed",
+      "at": "2026-12-07T14:17:36Z",
+      "source": "run",
+      "run_id": "20261207T131400Z-90d2780e28f28076"
     }
   }
 }
