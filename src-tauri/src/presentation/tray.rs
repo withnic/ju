@@ -6,6 +6,7 @@ use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent}
 use tauri::{App, AppHandle, Emitter, Manager, Wry};
 
 use crate::presentation::commands::{emit_status_events, AppController};
+use crate::presentation::mask_sensitive_text;
 
 pub const MENU_OPEN_SETTINGS: &str = "open_settings";
 pub const MENU_RELOAD_MODEL: &str = "reload_model";
@@ -43,16 +44,17 @@ pub fn sync_language_output_checks(app: &AppHandle, mode: &LanguageOutputMode, f
     let Some(menu) = app.try_state::<TrayLanguageMenu>() else {
         return;
     };
-    {
-        let mut last = match menu.last_synced.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        if !force && last.as_ref() == Some(mode) {
-            return;
-        }
-        *last = Some(mode.clone());
+    // Hold the lock until all three `set_checked` calls finish so concurrent syncs are
+    // serialized and `last_synced` always matches the visible check marks.
+    // (`set_checked` does not re-enter `on_menu_event`, so this cannot deadlock.)
+    let mut last = match menu.last_synced.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    if !force && last.as_ref() == Some(mode) {
+        return;
     }
+    *last = Some(mode.clone());
     let _ = menu
         .japanese_only
         .set_checked(*mode == LanguageOutputMode::JapaneseOnly);
@@ -156,7 +158,13 @@ pub fn setup_tray(app: &mut App) -> tauri::Result<()> {
                 let controller = app.state::<Arc<AppController>>();
                 let applied = match controller.set_default_language_output(mode) {
                     Ok(cfg) => cfg.default_language_output,
-                    Err(_) => controller.get_config().default_language_output,
+                    Err(err) => {
+                        controller.orchestrator().record_error(mask_sensitive_text(
+                            &err.to_string(),
+                            controller.home_dirs(),
+                        ));
+                        controller.get_config().default_language_output
+                    }
                 };
                 sync_language_output_checks(app, &applied, true);
                 emit_status_events(app, &controller);

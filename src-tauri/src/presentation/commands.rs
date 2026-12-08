@@ -251,6 +251,27 @@ impl AppController {
         })
     }
 
+    /// Initial non-blocking startup load of the configured translation model.
+    ///
+    /// Does nothing when `translation_model_path` is empty. On success, unrelated errors are
+    /// kept as they are (nothing stale is restored either). On failure, the masked error is
+    /// recorded, and the state moves to `Error` only when no recording session is active.
+    pub fn load_translation_model_on_startup(&self) -> JuResult<()> {
+        let config = self.orchestrator.config();
+        let model_path = config.translation_model_path;
+        if model_path.trim().is_empty() {
+            return Ok(());
+        }
+        let res = self
+            .orchestrator
+            .load_translation_model_quietly(&model_path, config.llama_server_path.as_deref());
+        if let Err(err) = &res {
+            self.orchestrator
+                .record_error_if_inactive(mask_sensitive_text(&err.to_string(), &self.home_dirs));
+        }
+        res
+    }
+
     /// Stops the `llama-server` child process and releases the translation model.
     pub fn unload_translation_model(&self) {
         self.orchestrator.unload_translation_model();

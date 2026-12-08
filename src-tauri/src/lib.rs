@@ -170,14 +170,9 @@ fn spawn_initial_translation_model_load(app: AppHandle, controller: Arc<AppContr
         return;
     }
     std::thread::spawn(move || {
-        let orchestrator = Arc::clone(controller.orchestrator());
-        let earlier_error = orchestrator.last_error();
-        if controller.reload_translation_model().is_ok() {
-            // A successful load clears errors; keep earlier startup errors visible.
-            if let Some(message) = earlier_error {
-                orchestrator.record_error(message);
-            }
-        }
+        // Startup-safe path: never clears/restores unrelated errors and never interrupts a
+        // recording session that started while llama-server was booting.
+        let _ = controller.load_translation_model_on_startup();
         emit_status_events(&app, &controller);
     });
 }

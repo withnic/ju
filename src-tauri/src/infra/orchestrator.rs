@@ -308,6 +308,55 @@ impl Orchestrator {
         }
     }
 
+    /// Loads the translation model for the non-blocking startup path.
+    ///
+    /// Unlike [`Self::load_translation_model`], this neither clears unrelated errors on success
+    /// nor records errors / changes state on failure: the caller decides via
+    /// [`Self::record_error_if_inactive`] so that an in-flight recording session started while
+    /// `llama-server` was booting is never interrupted.
+    pub fn load_translation_model_quietly(
+        &self,
+        model_path: &str,
+        llama_server_path: Option<&str>,
+    ) -> JuResult<()> {
+        let mut engine = self
+            .translation_engine
+            .lock()
+            .map_err(|_| JuError::InferenceError("translation engine lock poisoned".to_string()))?;
+        engine.load_model(model_path, llama_server_path)
+    }
+
+    /// Records `message` as the last error and, only when the current state is `Idle` or
+    /// `Error`, transitions to [`AppState::Error`] and resets the hotkey adapter.
+    ///
+    /// The state check and transition happen under the `state` lock, so an active
+    /// `Recording` / `Transcribing` / `Outputting` session is left untouched (only `last_error`
+    /// is updated). Returns `true` when the state was transitioned.
+    pub fn record_error_if_inactive(&self, message: impl Into<String>) -> bool {
+        let msg = message.into();
+        set_last_error(&self.last_error, msg.clone());
+        let next = AppState::Error { message: msg };
+        let transitioned = {
+            let mut guard = match self.state.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            if matches!(*guard, AppState::Idle | AppState::Error { .. }) {
+                *guard = next.clone();
+                true
+            } else {
+                false
+            }
+        };
+        if transitioned {
+            if let Ok(mut adapter) = self.hotkey_adapter.lock() {
+                adapter.reset();
+            }
+            self.notify_state_listeners(next);
+        }
+        transitioned
+    }
+
     /// Reloads the translation model using the current `translation_model_path` and
     /// `llama_server_path` from [`AppConfig`] (restarting `llama-server`).
     pub fn reload_translation_model(&self) -> JuResult<()> {

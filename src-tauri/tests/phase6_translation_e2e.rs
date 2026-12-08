@@ -511,3 +511,71 @@ fn scenario6_language_switch_unload_validation_and_diagnostics_masking() {
     assert!(!diagnostics.contains("ビルド"));
     assert!(!diagnostics.contains("I will build it with Rust."));
 }
+
+#[test]
+fn startup_translation_load_failure_does_not_interrupt_active_recording() {
+    let h = build(Options {
+        translation_loaded: false,
+        ..Options::default()
+    });
+    h.configure(
+        LanguageOutputMode::JapaneseOnly,
+        OutputDestination::ActiveWindowPaste,
+    );
+    let mut cfg = h.controller.get_config();
+    cfg.translation_model_path = h
+        .temp_path
+        .join("missing-plamo.gguf")
+        .to_string_lossy()
+        .into_owned();
+    h.orchestrator.update_config(cfg).expect("set path");
+
+    // Failure while recording: only last_error is recorded, the session keeps going.
+    h.orchestrator.start_recording().expect("start recording");
+    assert!(h.controller.load_translation_model_on_startup().is_err());
+    assert!(matches!(h.orchestrator.state(), AppState::Recording { .. }));
+    assert!(h.controller.get_status().last_error.is_some());
+    let outcome = h
+        .orchestrator
+        .stop_recording_and_process()
+        .expect("recording session must complete");
+    assert!(matches!(outcome, PipelineRunOutcome::Completed { .. }));
+    assert!(!h.controller.get_status().translation_model_loaded);
+
+    // Failure while idle: transitions to Error.
+    h.orchestrator.clear_error();
+    assert_eq!(h.orchestrator.state(), AppState::Idle);
+    assert!(h.controller.load_translation_model_on_startup().is_err());
+    assert!(matches!(h.orchestrator.state(), AppState::Error { .. }));
+}
+
+#[test]
+fn startup_translation_load_success_keeps_unrelated_errors_without_restoring_resolved_ones() {
+    let h = build(Options {
+        translation_loaded: false,
+        ..Options::default()
+    });
+    let mut cfg = h.controller.get_config();
+    cfg.translation_model_path = h.write_gguf("plamo-3-translate.gguf");
+    h.orchestrator.update_config(cfg).expect("set path");
+
+    // An unresolved, unrelated startup error stays visible after a successful load.
+    h.orchestrator.record_error("glossary load failed");
+    h.controller
+        .load_translation_model_on_startup()
+        .expect("startup load");
+    assert!(h.controller.get_status().translation_model_loaded);
+    assert_eq!(
+        h.controller.get_status().last_error.as_deref(),
+        Some("glossary load failed")
+    );
+    assert!(matches!(h.orchestrator.state(), AppState::Error { .. }));
+
+    // An error resolved by the user before the load finishes is not resurrected.
+    h.orchestrator.clear_error();
+    h.controller
+        .load_translation_model_on_startup()
+        .expect("startup load");
+    assert_eq!(h.controller.get_status().last_error, None);
+    assert_eq!(h.orchestrator.state(), AppState::Idle);
+}
