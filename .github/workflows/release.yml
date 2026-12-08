@@ -136,9 +136,13 @@ jobs:
           Copy-Item dist/ju.exe "upload/ju_$($env:VERSION_LABEL)_x64-portable.exe"
           Get-ChildItem upload
 
+      # whisper.cpp needs std::filesystem (macOS 10.15+). Apple Silicon starts at
+      # macOS 11, which also matches bundle.macOS.minimumSystemVersion.
       - name: Build the macOS app (Metal)
         if: runner.os == 'macOS'
         shell: bash
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
         run: |
           cargo tauri build --bundles app,dmg --features metal
           mkdir -p upload
