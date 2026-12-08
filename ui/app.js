@@ -6,6 +6,7 @@
   const DEFAULT_SILENCE_RMS_THRESHOLD = 0.01;
   const DEFAULT_CLIPBOARD_RESTORE_DELAY_MS = 150;
   const DEFAULT_TRANSLATION_TARGET_LANG = "en";
+  const PRESET_TARGET_LANGS = ["en", "ko", "zh-hans", "zh-hant"];
   const LANGUAGE_OUTPUT_VALUES = ["japanese_only", "english_translation_only", "bilingual_ja_en"];
   const DEFAULT_BADGE_POSITION = "bottom_right";
   const BADGE_POSITION_VALUES = [
@@ -22,15 +23,92 @@
     return BADGE_POSITION_VALUES.indexOf(value) >= 0 ? value : DEFAULT_BADGE_POSITION;
   }
 
+  function syncTranslationSectionVisibility() {
+    const langSelect = document.getElementById("output-language-select");
+    const panel = document.getElementById("translation-settings-panel");
+    const customField = document.getElementById("translation-target-lang-field");
+    const runningBanner = document.getElementById("translation-running-banner");
+    if (!langSelect) return;
+
+    const selected = langSelect.value || "ja";
+    const needsTranslation = selected !== "ja";
+    if (panel) panel.hidden = !needsTranslation;
+    if (customField) customField.hidden = selected !== "custom";
+    if (runningBanner) {
+      runningBanner.hidden = !(!needsTranslation && state.translationModelLoaded);
+    }
+  }
+
+  function findPresetTargetLang(lang) {
+    const lower = (lang || "").trim().toLowerCase();
+    for (let i = 0; i < PRESET_TARGET_LANGS.length; i += 1) {
+      if (PRESET_TARGET_LANGS[i] === lower) {
+        return PRESET_TARGET_LANGS[i];
+      }
+    }
+    return null;
+  }
+
+  function setTargetLangInputs(targetLang) {
+    const langSelect = document.getElementById("output-language-select");
+    const targetInput = document.getElementById("translation-target-lang");
+    const raw = (targetLang || "").trim() || DEFAULT_TRANSLATION_TARGET_LANG;
+    const preset = findPresetTargetLang(raw);
+    const normalized = preset || raw;
+    if (targetInput) {
+      targetInput.value = normalized;
+    }
+    if (langSelect) {
+      langSelect.value = preset ? preset : "custom";
+    }
+  }
+
+  function getLanguageOutputModeFromUi() {
+    const langSelect = document.getElementById("output-language-select");
+    const bilingualCheck = document.getElementById("bilingual-output-checkbox");
+    if (!langSelect || langSelect.value === "ja") {
+      return "japanese_only";
+    }
+    return bilingualCheck && bilingualCheck.checked
+      ? "bilingual_ja_en"
+      : "english_translation_only";
+  }
+
+  function getTargetLangFromUi() {
+    const langSelect = document.getElementById("output-language-select");
+    const targetInput = document.getElementById("translation-target-lang");
+    if (!langSelect || langSelect.value === "ja") {
+      const stored = state.config && state.config.translation_target_lang;
+      return (stored || "").trim() || DEFAULT_TRANSLATION_TARGET_LANG;
+    }
+    if (langSelect.value === "custom") {
+      return (targetInput && targetInput.value.trim()) || DEFAULT_TRANSLATION_TARGET_LANG;
+    }
+    return langSelect.value;
+  }
+
   function setDefaultLanguageOutputDisplay(mode) {
     if (LANGUAGE_OUTPUT_VALUES.indexOf(mode) < 0) return;
-    const select = document.getElementById("default-language-output-select");
-    if (select && select.value !== mode) {
-      select.value = mode;
+    const langSelect = document.getElementById("output-language-select");
+    const bilingualCheck = document.getElementById("bilingual-output-checkbox");
+    if (mode === "japanese_only") {
+      if (langSelect) langSelect.value = "ja";
+      if (bilingualCheck) bilingualCheck.checked = false;
+    } else {
+      if (langSelect && langSelect.value === "ja") {
+        const storedLang =
+          (state.config && state.config.translation_target_lang) ||
+          DEFAULT_TRANSLATION_TARGET_LANG;
+        setTargetLangInputs(storedLang);
+      }
+      if (bilingualCheck) {
+        bilingualCheck.checked = mode === "bilingual_ja_en";
+      }
     }
     if (state.config) {
       state.config.default_language_output = mode;
     }
+    syncTranslationSectionVisibility();
   }
 
   function parseNumberOrDefault(raw, fallback) {
@@ -44,6 +122,7 @@
   const state = {
     config: null,
     devices: [],
+    translationModelLoaded: false,
     isRecordingHotkey: false,
     hotkeyBeforeRecord: DEFAULT_HOTKEY,
     pendingSingleModifier: null,
@@ -124,9 +203,11 @@
       }
     }
 
+    const loaded = Boolean(status.translation_model_loaded);
+    state.translationModelLoaded = loaded;
+
     const translationText = document.getElementById("translation-model-status-text");
     if (translationText) {
-      const loaded = Boolean(status.translation_model_loaded);
       translationText.textContent = loaded
         ? "翻訳モデル状態: 読込済み (llama-server 稼働中)"
         : "翻訳モデル状態: 未読込 (llama-server 停止中)";
@@ -135,6 +216,8 @@
 
     if (status.default_language_output) {
       setDefaultLanguageOutputDisplay(status.default_language_output);
+    } else {
+      syncTranslationSectionVisibility();
     }
 
     const alertBanner = document.getElementById("alert-banner");
@@ -410,9 +493,17 @@
     document.getElementById("model-path").value = cfg.model_path || "";
     document.getElementById("translation-model-path").value = cfg.translation_model_path || "";
     document.getElementById("llama-server-path").value = cfg.llama_server_path || "";
-    document.getElementById("default-language-output-select").value = cfg.default_language_output || "japanese_only";
-    document.getElementById("translation-target-lang").value =
-      cfg.translation_target_lang || DEFAULT_TRANSLATION_TARGET_LANG;
+    const targetLang = cfg.translation_target_lang || DEFAULT_TRANSLATION_TARGET_LANG;
+    const outputMode = cfg.default_language_output || "japanese_only";
+    document.getElementById("translation-target-lang").value = targetLang;
+    if (outputMode === "japanese_only") {
+      document.getElementById("output-language-select").value = "ja";
+      document.getElementById("bilingual-output-checkbox").checked = false;
+    } else {
+      setTargetLangInputs(targetLang);
+      document.getElementById("bilingual-output-checkbox").checked = outputMode === "bilingual_ja_en";
+    }
+    syncTranslationSectionVisibility();
     document.getElementById("glossary-path").value = cfg.glossary_path || "";
     document.getElementById("hotkey-input").value = cfg.hotkey || DEFAULT_HOTKEY;
     document.getElementById("trigger-mode-select").value = cfg.trigger_mode || "hold";
@@ -465,9 +556,9 @@
     base.translation_model_path = document.getElementById("translation-model-path").value.trim();
     const llamaServerPath = document.getElementById("llama-server-path").value.trim();
     base.llama_server_path = llamaServerPath ? llamaServerPath : null;
-    base.default_language_output = document.getElementById("default-language-output-select").value;
+    base.default_language_output = getLanguageOutputModeFromUi();
     const targetLangEl = document.getElementById("translation-target-lang");
-    const resolvedTargetLang = targetLangEl.value.trim() || DEFAULT_TRANSLATION_TARGET_LANG;
+    const resolvedTargetLang = getTargetLangFromUi();
     targetLangEl.value = resolvedTargetLang;
     base.translation_target_lang = resolvedTargetLang;
     base.glossary_path = document.getElementById("glossary-path").value.trim();
@@ -733,20 +824,47 @@
     }
   }
 
-  async function handleDefaultLanguageOutputChange() {
-    const select = document.getElementById("default-language-output-select");
-    if (!select || LANGUAGE_OUTPUT_VALUES.indexOf(select.value) < 0) return;
+  async function handleOutputLanguageOrBilingualChange(changedTargetLang) {
+    const langSelect = document.getElementById("output-language-select");
+    const targetInput = document.getElementById("translation-target-lang");
+    if (!langSelect) return;
+
+    if (changedTargetLang && PRESET_TARGET_LANGS.indexOf(langSelect.value) >= 0 && targetInput) {
+      targetInput.value = langSelect.value;
+    }
+    syncTranslationSectionVisibility();
+
+    const nextMode = getLanguageOutputModeFromUi();
+    if (nextMode !== "japanese_only" && !state.translationModelLoaded) {
+      setFeedback("翻訳モデルを設定して「翻訳モデル再読込」または「設定を保存」を押してください", false);
+      return;
+    }
+
     try {
-      const saved = await invoke("set_default_language_output", { mode: select.value });
-      if (state.config && saved) {
-        state.config.default_language_output = saved.default_language_output;
+      if (nextMode === "japanese_only") {
+        const saved = await invoke("set_default_language_output", { mode: nextMode });
+        if (state.config && saved) {
+          state.config.default_language_output = saved.default_language_output;
+        }
+        setFeedback("出力言語を「日本語（翻訳なし）」に変更しました", false);
+        return;
       }
-      setFeedback("既定出力言語を変更しました", false);
+
+      const selectedTarget = getTargetLangFromUi();
+      const updated = state.config ? JSON.parse(JSON.stringify(state.config)) : collectConfigFromForm();
+      updated.default_language_output = nextMode;
+      updated.translation_target_lang = selectedTarget;
+      const saved = await invoke("save_config", { config: updated });
+      if (saved) {
+        state.config = JSON.parse(JSON.stringify(saved));
+      }
+      renderStatus(await invoke("get_status"));
+      setFeedback("出力言語を「" + selectedTarget + "」に変更しました", false);
     } catch (err) {
       if (state.config) {
-        select.value = state.config.default_language_output || "japanese_only";
+        setDefaultLanguageOutputDisplay(state.config.default_language_output || "japanese_only");
       }
-      setFeedback("既定出力言語の変更失敗: " + String(err), true);
+      setFeedback("出力言語の変更失敗: " + String(err), true);
     }
   }
 
@@ -986,8 +1104,17 @@
     document.getElementById("unload-translation-model-btn").addEventListener("click", function () {
       void handleUnloadTranslationModel();
     });
-    document.getElementById("default-language-output-select").addEventListener("change", function () {
-      void handleDefaultLanguageOutputChange();
+    document.getElementById("unload-translation-model-quick-btn").addEventListener("click", function () {
+      void handleUnloadTranslationModel();
+    });
+    document.getElementById("output-language-select").addEventListener("change", function () {
+      void handleOutputLanguageOrBilingualChange(true);
+    });
+    document.getElementById("translation-target-lang").addEventListener("change", function () {
+      void handleOutputLanguageOrBilingualChange(false);
+    });
+    document.getElementById("bilingual-output-checkbox").addEventListener("change", function () {
+      void handleOutputLanguageOrBilingualChange(false);
     });
     document.getElementById("hotkey-input").addEventListener("click", function () {
       if (!state.isRecordingHotkey) {
@@ -1060,9 +1187,7 @@
       if (statusRes.status === "fulfilled" && statusRes.value) {
         renderStatus(statusRes.value);
       }
-      if (devicesRes.status === "rejected") {
-        setFeedback("マイク一覧取得失敗: " + String(devicesRes.reason), true);
-      } else if (cfgRes.status === "rejected") {
+      if (cfgRes.status === "rejected") {
         setFeedback("設定読込失敗: " + String(cfgRes.reason), true);
       }
       await loadGlossarySummary();

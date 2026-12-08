@@ -108,7 +108,7 @@
 
       <section id="tab-models-translation" class="tab-panel">
         <div class="card">
-          <h2>Whisper モデル (GGML .bin)</h2>
+          <h2>音声認識モデル (Whisper GGML .bin・入力: 日本語)</h2>
           <div class="form-grid">
             <label class="field">
               <span>Whisper モデルファイルパス</span>
@@ -123,46 +123,70 @@
         </div>
 
         <div class="card">
-          <h2>翻訳モデル (PLaMo 3 Translate GGUF)</h2>
+          <h2>出力言語・翻訳</h2>
           <div class="form-grid">
             <label class="field">
-              <span>翻訳 GGUF モデルファイルパス</span>
-              <div class="row">
-                <input id="translation-model-path" type="text" placeholder="C:\models\plamo-3-translate-0.8b.gguf" />
-                <button id="browse-translation-model-btn" type="button" class="btn">参照…</button>
-                <button id="reload-translation-model-btn" type="button" class="btn btn--secondary">翻訳モデル再読込</button>
-                <button id="unload-translation-model-btn" type="button" class="btn btn--danger">停止（アンロード）</button>
-              </div>
-            </label>
-            <label class="field">
-              <span>llama-server 実行ファイルパス（任意・空欄で自動検出）</span>
-              <div class="row">
-                <input id="llama-server-path" type="text" placeholder="空欄: ju と同じフォルダ → PATH の順に llama-server を探します" />
-                <button id="browse-llama-server-btn" type="button" class="btn">参照…</button>
-              </div>
-            </label>
-            <p id="translation-model-status-text" class="hint">翻訳モデル状態: 未読込</p>
-            <p class="notice">翻訳モデルを読み込むと、裏側で PC 内部専用（<code>127.0.0.1</code>・空きポート自動選択）の <code>llama-server</code> が自動起動します。不要なときは『停止』ボタンで即座に終了でき、<code>ju</code> 終了時にも自動停止します。停止すると全体の既定出力言語は「日本語のみ」に戻ります。</p>
-          </div>
-        </div>
-
-        <div class="card">
-          <h2>出力言語・翻訳</h2>
-          <div class="form-grid two-col">
-            <label class="field">
-              <span>全体の既定出力言語</span>
-              <select id="default-language-output-select">
-                <option value="japanese_only">日本語のみ</option>
-                <option value="english_translation_only">英語のみ</option>
-                <option value="bilingual_ja_en">日英同時</option>
+              <span>出力言語（モード別ルール未一致時の既定）</span>
+              <select id="output-language-select">
+                <option value="ja">日本語（翻訳なし）</option>
+                <option value="en">英語 (en)</option>
+                <option value="ko">韓国語 (ko)</option>
+                <option value="zh-hans">中国語・簡体字 (zh-hans)</option>
+                <option value="zh-hant">中国語・繁体字 (zh-hant)</option>
+                <option value="custom">その他（言語コードを入力）</option>
               </select>
             </label>
-            <label class="field">
-              <span>翻訳ターゲット言語 (既定: en)</span>
-              <input id="translation-target-lang" type="text" maxlength="16" value="en" placeholder="en" />
-            </label>
+
+            <div id="translation-running-banner" hidden>
+              <div class="notice row">
+                <span>翻訳用 <code>llama-server</code> が裏で待機中です。不要な場合は停止できます。</span>
+                <button id="unload-translation-model-quick-btn" type="button" class="btn btn--danger">停止（アンロード）</button>
+              </div>
+            </div>
+
+            <div id="translation-settings-panel" hidden>
+              <div class="form-grid">
+                <div id="translation-target-lang-field" hidden>
+                  <label class="field">
+                    <span>翻訳言語コード (例: en, ko, zh-Hans, fr)</span>
+                    <input id="translation-target-lang" type="text" maxlength="16" value="en" placeholder="en" />
+                  </label>
+                </div>
+
+                <label class="field checkbox-field">
+                  <input id="bilingual-output-checkbox" type="checkbox" />
+                  <span>元の日本語も一緒に出力する（同時出力）</span>
+                </label>
+
+                <div class="subcard">
+                  <div class="subcard__header">
+                    <strong>翻訳モデル (PLaMo 3 Translate GGUF)</strong>
+                  </div>
+                  <div class="form-grid">
+                    <label class="field">
+                      <span>llama-server 実行ファイルパス（任意・空欄で自動検出）</span>
+                      <div class="row">
+                        <input id="llama-server-path" type="text" placeholder="空欄: ju と同じフォルダ → PATH の順に llama-server を探します" />
+                        <button id="browse-llama-server-btn" type="button" class="btn">参照…</button>
+                      </div>
+                    </label>
+                    <label class="field">
+                      <span>翻訳 GGUF モデルファイルパス</span>
+                      <div class="row">
+                        <input id="translation-model-path" type="text" placeholder="C:\models\plamo-3-translate-0.8b.gguf" />
+                        <button id="browse-translation-model-btn" type="button" class="btn">参照…</button>
+                        <button id="reload-translation-model-btn" type="button" class="btn btn--secondary">翻訳モデル再読込</button>
+                        <button id="unload-translation-model-btn" type="button" class="btn btn--danger">停止（アンロード）</button>
+                      </div>
+                    </label>
+                    <p id="translation-model-status-text" class="hint">翻訳モデル状態: 未読込</p>
+                    <p class="notice">日本語以外の言語へ翻訳するときだけ使用します。読み込むと裏側で PC 内部専用（<code>127.0.0.1</code>・空きポート自動選択）の <code>llama-server</code> が自動起動し、『停止』ボタンまたは <code>ju</code> 終了時に自動停止します（停止すると出力言語は「日本語」に戻ります）。</p>
+                  </div>
+                </div>
+              </div>
+            </div>
           </div>
-          <p class="hint">モード別ルールに一致しないアプリではこの既定出力言語を使います。タスクトレイからも切り替えられます。翻訳モデルのパスが空のときは「日本語のみ」で保存されます。</p>
+          <p class="hint">タスクトレイからも「日本語のみ / 翻訳のみ / 同時出力」を切り替えられます。翻訳モデルのパスが空のまま保存すると「日本語（翻訳なし）」になります。</p>
         </div>
       </section>
 

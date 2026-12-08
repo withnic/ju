@@ -233,24 +233,38 @@ fn build_cpal_input_stream(
     }
 }
 
+fn enumerate_input_devices_on_current_thread() -> JuResult<Vec<AudioDeviceInfo>> {
+    let host = cpal::default_host();
+    let default_name = host
+        .default_input_device()
+        .and_then(|device| device.name().ok());
+    let devices = host
+        .input_devices()
+        .map_err(|err| JuError::AudioError(format!("failed to list audio input devices: {err}")))?;
+
+    let mut list = Vec::new();
+    for device in devices {
+        if let Ok(name) = device.name() {
+            let is_default = default_name.as_deref() == Some(name.as_str());
+            list.push(AudioDeviceInfo { name, is_default });
+        }
+    }
+    Ok(list)
+}
+
 impl AudioCapture for CpalAudioCapture {
     fn list_input_devices(&self) -> JuResult<Vec<AudioDeviceInfo>> {
-        let host = cpal::default_host();
-        let default_name = host
-            .default_input_device()
-            .and_then(|device| device.name().ok());
-        let devices = host.input_devices().map_err(|err| {
-            JuError::AudioError(format!("failed to list audio input devices: {err}"))
-        })?;
-
-        let mut list = Vec::new();
-        for device in devices {
-            if let Ok(name) = device.name() {
-                let is_default = default_name.as_deref() == Some(name.as_str());
-                list.push(AudioDeviceInfo { name, is_default });
-            }
-        }
-        Ok(list)
+        // Run WASAPI/CoreAudio enumeration on a fresh thread so Windows UI/STA COM
+        // initialization cannot cause RPC_E_CHANGED_MODE errors.
+        let worker = std::thread::Builder::new()
+            .name("ju-audio-devices".to_string())
+            .spawn(enumerate_input_devices_on_current_thread)
+            .map_err(|err| {
+                JuError::AudioError(format!("failed to spawn audio device enumeration: {err}"))
+            })?;
+        worker.join().map_err(|_| {
+            JuError::AudioError("audio device enumeration thread panicked".to_string())
+        })?
     }
 
     fn start_recording(&mut self, device_name: Option<&str>) -> JuResult<()> {
@@ -483,5 +497,16 @@ impl AudioCapture for MockAudioCapture {
 
     fn is_recording(&self) -> bool {
         self.recording
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn list_input_devices_runs_on_worker_thread_without_panicking() {
+        let capture = CpalAudioCapture::new();
+        let _ = capture.list_input_devices();
     }
 }
