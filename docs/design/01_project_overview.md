@@ -30,7 +30,7 @@
 
 | 区分 | 項目 | 内容・仕様 |
 | :---- | :---- | :---- |
-| **In-Scope** | 常駐 UI 基盤 | Windows スタートアップ登録対応のシングルバイナリ常駐、タスクトレイ格納、非フォーカス最前面状態バッジ（待機/録音中/認識中/エラー + 経過秒数）、Tauri v2 設定ウィンドウ |
+| **In-Scope** | 常駐 UI 基盤 | Windows スタートアップ登録対応のシングルバイナリ常駐、タスクトレイ格納、非フォーカス最前面状態バッジ（待機/録音中/認識中/エラー + 経過秒数、6 箇所の表示位置選択対応）、Tauri v2 設定ウィンドウ |
 |  | グローバルホットキー・録音・音響解析 | Hold / Toggle 切替、マイク選択、16kHz モノラル PCM 録音、最小発話時間・無音 RMS スキップ、RMS/dB・正規化音量・推定感情ラベル算出 |
 |  | ローカル GGUF 推論・多言語翻訳 | Whisper（`whisper-rs`）による日本語文字起こし（CUDA / Metal / CPU 自動切替・手動再読込）と、`pfnet/plamo-3-translate-0.8b` GGUF（`llama-server` 自動管理）によるテキスト翻訳。全体の既定言語出力（日本語のみ / 英語のみ / 日英同時）＋トレイ即時切替＋`target_lang` 多言語拡張対応 |
 |  | フィラー除去・辞書連携 | 編集可能フィラーリスト除外、`voice-glossary.yaml`（`terms` / `alias_modes` / `app_modes`）直読み・監視リロード、モード別 `initial_prompt` / 末尾句点除去 / トリム |
@@ -57,6 +57,7 @@
 * **完了条件（受け入れ基準）**:
   - [x] `docs/specs/001_initial_mvp.md` の全チェック項目を満たすこと
   - [ ] `docs/specs/002_plamo_translation.md` のチェック項目を満たすこと
+  - [ ] `docs/specs/003_ui_ux_improvements.md` のチェック項目を満たすこと
   - [x] `crates/ju-core` の依存境界チェック（`clippy.toml`）を含む `cargo clippy --all-targets -- -D warnings` および `cargo fmt --check` が警告・エラー 0 で通ること
   - [x] 辞書置換・フィラー除外・日英同時出力・音響メタデータ・WSL 判定・HTTP ペイロード生成・無音スキップ・アトミック保存・パス検証・モック結合シナリオのテストがすべてパスすること
   - [x] `reifu hook verify` がエラー 0 で通過し、`BLOCKED_REPORT.md` が生成されていないこと

@@ -53,6 +53,18 @@ pub enum OutputDestination {
     Both,
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum BadgePosition {
+    #[default]
+    BottomRight,
+    BottomCenter,
+    BottomLeft,
+    TopRight,
+    TopCenter,
+    TopLeft,
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
 pub struct AudioMetadata {
     pub duration_ms: u64,
@@ -108,6 +120,7 @@ pub struct AppConfig {
     pub hotkey: String,
     pub trigger_mode: RecordingTriggerMode,
     pub startup_enabled: bool, // 既定 false（Windows スタートアップ登録同期用）
+    pub badge_position: BadgePosition, // 既定 BottomRight（6 箇所配置対応）
     pub min_duration_ms: u64,
     pub silence_rms_threshold: f32,
     pub filler_words: Vec<String>,
