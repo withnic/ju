@@ -195,12 +195,14 @@
 
     const modelText = document.getElementById("model-status-text");
     if (modelText) {
-      if (status.model_loaded) {
+      const whisperLoaded = Boolean(status.model_loaded);
+      if (whisperLoaded) {
         const backend = status.model_backend ? String(status.model_backend).toUpperCase() : "UNKNOWN";
-        modelText.textContent = "モデル状態: 読込済み (" + backend + ")";
+        modelText.textContent = "モデル状態: OK — 読込済み (" + backend + ")";
       } else {
-        modelText.textContent = "モデル状態: 未読込";
+        modelText.textContent = "モデル状態: 未読込（「参照…」で選択するか「モデル再読込」を押してください）";
       }
+      modelText.classList.toggle("status-text--loaded", whisperLoaded);
     }
 
     const loaded = Boolean(status.translation_model_loaded);
@@ -209,8 +211,8 @@
     const translationText = document.getElementById("translation-model-status-text");
     if (translationText) {
       translationText.textContent = loaded
-        ? "翻訳モデル状態: 読込済み (llama-server 稼働中)"
-        : "翻訳モデル状態: 未読込 (llama-server 停止中)";
+        ? "翻訳モデル状態: OK — 読込済み (llama-server 稼働中)"
+        : "翻訳モデル状態: 未読込 (llama-server 停止中 —「参照…」で選択するか「翻訳モデル再読込」を押してください)";
       translationText.classList.toggle("status-text--loaded", loaded);
     }
 
@@ -636,7 +638,10 @@
         const meta = document.createElement("div");
         meta.className = "history-meta";
         const modeText = rec.matched_mode ? rec.matched_mode : "既定";
-        meta.textContent = rec.timestamp + " | " + rec.active_app + " | モード: " + modeText;
+        const headerText = rec.timestamp + " | " + rec.active_app + " | モード: " + modeText;
+        meta.textContent = headerText;
+
+        const detailLines = [headerText, "出力: " + (rec.final_text || "")];
 
         const copyBtn = document.createElement("button");
         copyBtn.type = "button";
@@ -646,33 +651,45 @@
           void copyText(rec.final_text || "", "履歴テキスト");
         });
 
+        const copyDetailBtn = document.createElement("button");
+        copyDetailBtn.type = "button";
+        copyDetailBtn.className = "btn btn--secondary";
+        copyDetailBtn.textContent = "詳細をコピー";
+
+        const actions = document.createElement("div");
+        actions.className = "row";
+        actions.appendChild(copyBtn);
+        actions.appendChild(copyDetailBtn);
+
         header.appendChild(meta);
-        header.appendChild(copyBtn);
+        header.appendChild(actions);
         item.appendChild(header);
 
         const finalP = document.createElement("p");
         finalP.className = "history-body";
-        finalP.textContent = "出力: " + (rec.final_text || "");
+        finalP.textContent = detailLines[1];
         item.appendChild(finalP);
 
         if (rec.raw_text && rec.raw_text !== rec.final_text) {
+          const rawLine = "認識: " + rec.raw_text;
+          detailLines.push(rawLine);
           const rawP = document.createElement("p");
           rawP.className = "history-meta";
-          rawP.textContent = "認識: " + rec.raw_text;
+          rawP.textContent = rawLine;
           item.appendChild(rawP);
         }
 
         if (rec.translated_text) {
+          const transLine = "翻訳: " + rec.translated_text;
+          detailLines.push(transLine);
           const transP = document.createElement("p");
           transP.className = "history-meta";
-          transP.textContent = "翻訳: " + rec.translated_text;
+          transP.textContent = transLine;
           item.appendChild(transP);
         }
 
         if (rec.audio) {
-          const audioP = document.createElement("p");
-          audioP.className = "history-meta";
-          audioP.textContent =
+          const audioLine =
             "音響: " +
             String(rec.audio.duration_ms) +
             "ms / " +
@@ -681,8 +698,17 @@
             Number(rec.audio.normalized_volume).toFixed(2) +
             " / 感情 " +
             rec.audio.estimated_emotion;
+          detailLines.push(audioLine);
+          const audioP = document.createElement("p");
+          audioP.className = "history-meta";
+          audioP.textContent = audioLine;
           item.appendChild(audioP);
         }
+
+        const detailText = detailLines.join("\n");
+        copyDetailBtn.addEventListener("click", function () {
+          void copyText(detailText, "履歴詳細");
+        });
 
         listEl.appendChild(item);
       });
@@ -728,7 +754,7 @@
       });
       if (typeof selected === "string" && selected.length > 0) {
         input.value = selected;
-        setFeedback("モデルファイルを選択しました。「設定を保存」または「モデル再読込」で反映されます", false);
+        await handleReloadModel();
       }
     } catch (err) {
       setFeedback("モデル選択失敗: " + String(err), true);
@@ -744,10 +770,14 @@
       });
       if (typeof selected === "string" && selected.length > 0) {
         input.value = selected;
-        setFeedback("辞書ファイルを選択しました。「設定を保存」で反映されます", false);
+        const payload = collectConfigFromForm();
+        const saved = await invoke("save_config", { config: payload });
+        applyConfigToForm(saved);
+        await loadGlossarySummary();
+        setFeedback("辞書ファイルを読み込み・保存しました", false);
       }
     } catch (err) {
-      setFeedback("辞書選択失敗: " + String(err), true);
+      setFeedback("辞書読込失敗: " + String(err), true);
     }
   }
 
@@ -760,7 +790,7 @@
       });
       if (typeof selected === "string" && selected.length > 0) {
         input.value = selected;
-        setFeedback("翻訳モデルを選択しました。「翻訳モデル再読込」で読み込まれます", false);
+        await handleReloadTranslationModel();
       }
     } catch (err) {
       setFeedback("翻訳モデル選択失敗: " + String(err), true);
@@ -776,7 +806,15 @@
       });
       if (typeof selected === "string" && selected.length > 0) {
         input.value = selected;
-        setFeedback("llama-server を選択しました。「設定を保存」または「翻訳モデル再読込」で反映されます", false);
+        const translationModelEl = document.getElementById("translation-model-path");
+        if (translationModelEl && translationModelEl.value.trim().length > 0) {
+          await handleReloadTranslationModel();
+        } else {
+          const payload = collectConfigFromForm();
+          const saved = await invoke("save_config", { config: payload });
+          applyConfigToForm(saved);
+          setFeedback("llama-server を保存しました。続けて翻訳 GGUF モデルを選択してください", false);
+        }
       }
     } catch (err) {
       setFeedback("llama-server 選択失敗: " + String(err), true);
@@ -1058,15 +1096,25 @@
   }
 
   async function handleReloadModel() {
+    const btn = document.getElementById("reload-model-btn");
+    if (btn) btn.disabled = true;
     try {
       const payload = collectConfigFromForm();
-      await invoke("save_config", { config: payload });
+      const saved = await invoke("save_config", { config: payload });
+      applyConfigToForm(saved);
+      setFeedback("モデルを読み込んでいます…", false);
       const res = await invoke("reload_model");
-      const status = await invoke("get_status");
-      renderStatus(status);
-      setFeedback("モデルを再読込しました (" + String(res.backend).toUpperCase() + ")", false);
+      renderStatus(await invoke("get_status"));
+      setFeedback("モデルを読み込みました (" + String(res.backend).toUpperCase() + ")", false);
     } catch (err) {
+      try {
+        renderStatus(await invoke("get_status"));
+      } catch (_ignored) {
+        // keep the original error visible
+      }
       setFeedback("モデル読込失敗: " + String(err), true);
+    } finally {
+      if (btn) btn.disabled = false;
     }
   }
 

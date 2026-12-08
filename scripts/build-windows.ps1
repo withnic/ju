@@ -64,9 +64,37 @@ function Initialize-MsvcX64Env {
     $env:LIB = if ($env:LIB) { ($LibDirs -join ";") + ";" + $env:LIB } else { $LibDirs -join ";" }
 }
 
+function Initialize-SanitizedPath {
+    $CleanEntries = @()
+    foreach ($Entry in ($env:PATH -split ";")) {
+        $Normalized = $Entry.Replace('"', "").Trim()
+        if ($Normalized -ne "") {
+            $CleanEntries += $Normalized
+        }
+    }
+
+    $CargoBin = if ($env:CARGO_HOME -and $env:CARGO_HOME.Trim() -ne "") {
+        Join-Path $env:CARGO_HOME "bin"
+    }
+    elseif ($env:USERPROFILE -and $env:USERPROFILE.Trim() -ne "") {
+        Join-Path $env:USERPROFILE ".cargo\bin"
+    }
+    else {
+        $null
+    }
+
+    if ($CargoBin -and (Test-Path -LiteralPath $CargoBin)) {
+        $CleanEntries = @($CargoBin) + @($CleanEntries | Where-Object { $_ -ne $CargoBin })
+    }
+
+    $env:PATH = $CleanEntries -join ";"
+}
+
 $ExitCode = 0
 Push-Location $RepoRoot
 try {
+    Initialize-SanitizedPath
+
     $VsEditions = @("BuildTools", "Community", "Professional", "Enterprise")
     $VsRoots = @(
         "C:\Program Files (x86)\Microsoft Visual Studio\2022",

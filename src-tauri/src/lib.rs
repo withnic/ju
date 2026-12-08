@@ -25,9 +25,9 @@ use crate::infra::os_adapter::{
     from_global_hotkey_state, parse_hotkey_binding, GlobalHotkeyRegistrar, NativeOsAdapter,
     TokioDelayScheduler,
 };
-use crate::infra::storage::AppStorage;
+use crate::infra::storage::{validate_existing_file_path, AppStorage};
 use crate::infra::translation_engine::LlamaServerTranslationEngine;
-use crate::infra::whisper_engine::WhisperRsEngine;
+use crate::infra::whisper_engine::{normalize_native_path, WhisperRsEngine};
 use crate::infra::SystemClock;
 use crate::presentation::badge::position_badge_window;
 use crate::presentation::commands::{
@@ -177,13 +177,40 @@ fn spawn_initial_translation_model_load(app: AppHandle, controller: Arc<AppContr
     });
 }
 
+/// Resolves `~/.toranomaki/voice-glossary.yaml` when present as a regular non-symlink file.
+pub fn detect_default_toranomaki_glossary_path(home_dirs: &[String]) -> Option<String> {
+    for home in home_dirs {
+        let trimmed = home.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let candidate = PathBuf::from(trimmed)
+            .join(".toranomaki")
+            .join("voice-glossary.yaml");
+        let Some(candidate_str) = candidate.to_str() else {
+            continue;
+        };
+        if let Ok(canonical) = validate_existing_file_path(candidate_str, "glossary_path") {
+            return Some(normalize_native_path(&canonical));
+        }
+    }
+    None
+}
+
 /// Starts the Tauri v2 desktop application with system tray, status badge, and settings UI.
 pub fn run() -> JuResult<()> {
     let builder = tauri::Builder::default()
         .setup(|app| {
             let data_dir = app.path().app_data_dir()?;
             let storage = AppStorage::new(data_dir).map_err(|e| e.to_string())?;
-            let config = storage.load_or_init_config().map_err(|e| e.to_string())?;
+            let mut config = storage.load_or_init_config().map_err(|e| e.to_string())?;
+            let home_dirs = collect_env_home_dirs();
+            if config.glossary_path.trim().is_empty() {
+                if let Some(detected_glossary) = detect_default_toranomaki_glossary_path(&home_dirs)
+                {
+                    config.glossary_path = detected_glossary;
+                }
+            }
 
             let mut startup_errors: Vec<String> = Vec::new();
             let initial_glossary = if config.glossary_path.trim().is_empty() {
@@ -232,7 +259,6 @@ pub fn run() -> JuResult<()> {
                 }
             }
 
-            let home_dirs = collect_env_home_dirs();
             let exe_path = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("ju"));
 
             let hotkey_reloader: Arc<dyn HotkeyReloader> = Arc::new(TauriHotkeyReloader {
@@ -345,4 +371,38 @@ pub fn run() -> JuResult<()> {
         }
     });
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::detect_default_toranomaki_glossary_path;
+
+    #[test]
+    fn detect_default_toranomaki_glossary_path_finds_regular_file_and_skips_missing() {
+        let missing_dir = tempfile::tempdir().expect("missing tempdir");
+        assert_eq!(
+            detect_default_toranomaki_glossary_path(&[missing_dir
+                .path()
+                .to_string_lossy()
+                .into_owned()]),
+            None
+        );
+
+        let home_dir = tempfile::tempdir().expect("home tempdir");
+        let toranomaki_dir = home_dir.path().join(".toranomaki");
+        std::fs::create_dir_all(&toranomaki_dir).expect("create .toranomaki");
+        let glossary_file = toranomaki_dir.join("voice-glossary.yaml");
+        std::fs::write(&glossary_file, "terms: []\n").expect("write glossary");
+
+        let detected = detect_default_toranomaki_glossary_path(&[
+            missing_dir.path().to_string_lossy().into_owned(),
+            home_dir.path().to_string_lossy().into_owned(),
+        ])
+        .expect("should detect .toranomaki/voice-glossary.yaml");
+
+        let expected = crate::infra::whisper_engine::normalize_native_path(
+            &std::fs::canonicalize(&glossary_file).expect("canonicalize"),
+        );
+        assert_eq!(detected, expected);
+    }
 }
