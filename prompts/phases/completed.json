@@ -24,6 +24,12 @@
       "at": "2026-12-07T14:17:36Z",
       "source": "run",
       "run_id": "20261207T131400Z-90d2780e28f28076"
+    },
+    "05_plamo_translation_core_infra": {
+      "status": "completed",
+      "at": "2026-12-08T06:27:16Z",
+      "source": "run",
+      "run_id": "20261208T061228Z-48c33aecd2959721"
     }
   }
 }
