@@ -1058,6 +1058,27 @@
     return null;
   }
 
+  // Maps a modifier KeyboardEvent.code to the side-specific single-modifier
+  // hotkey name understood by the backend (e.g. "ControlRight" -> "RightCtrl").
+  function sidedModifierName(code) {
+    switch (code) {
+      case "ControlLeft":
+        return "LeftCtrl";
+      case "ControlRight":
+        return "RightCtrl";
+      case "AltLeft":
+        return "LeftAlt";
+      case "AltRight":
+        return "RightAlt";
+      case "ShiftLeft":
+        return "LeftShift";
+      case "ShiftRight":
+        return "RightShift";
+      default:
+        return null;
+    }
+  }
+
   function formatModifiers(event) {
     const mods = [];
     if (event.ctrlKey) mods.push("Ctrl");
@@ -1106,9 +1127,10 @@
     }
 
     if (isModifierCode(event.code)) {
-      if (mods.length === 1 && mods[0] !== "Super") {
-        state.pendingSingleModifier = mods[0];
-        input.value = mods[0] + "+... (離すと単体登録)";
+      const sided = sidedModifierName(event.code);
+      if (mods.length === 1 && mods[0] !== "Super" && sided) {
+        state.pendingSingleModifier = sided;
+        input.value = sided + "+... (離すと単体登録)";
       } else {
         state.pendingSingleModifier = null;
         input.value = mods.length > 0 ? mods.join("+") + "+..." : "キーを押してください...";
