@@ -17,6 +17,8 @@ pub const MENU_OUTPUT_BILINGUAL: &str = "output_bilingual_ja_en";
 pub const MENU_OPEN_HISTORY: &str = "open_history";
 pub const MENU_QUIT: &str = "quit";
 pub const OPEN_TAB_EVENT: &str = "ju:open-tab";
+/// First (leftmost) settings tab opened from the tray "設定を開く" entry.
+pub const SETTINGS_FIRST_TAB: &str = "input-audio";
 
 /// Tray `CheckMenuItem` handles for the global default language output switch.
 pub struct TrayLanguageMenu {
@@ -172,7 +174,7 @@ pub fn setup_tray(app: &mut App) -> tauri::Result<()> {
             }
             match id {
                 MENU_OPEN_SETTINGS => {
-                    reveal_main_window(app, Some("general"));
+                    reveal_main_window(app, Some(SETTINGS_FIRST_TAB));
                 }
                 MENU_RELOAD_MODEL => {
                     let controller = app.state::<Arc<AppController>>();
@@ -194,7 +196,7 @@ pub fn setup_tray(app: &mut App) -> tauri::Result<()> {
                 }
                 MENU_QUIT => {
                     if let Some(controller) = app.try_state::<Arc<AppController>>() {
-                        controller.unload_translation_model();
+                        controller.shutdown_translation_engine();
                     }
                     app.exit(0);
                 }

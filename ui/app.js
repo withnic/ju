@@ -7,6 +7,31 @@
   const DEFAULT_CLIPBOARD_RESTORE_DELAY_MS = 150;
   const DEFAULT_TRANSLATION_TARGET_LANG = "en";
   const LANGUAGE_OUTPUT_VALUES = ["japanese_only", "english_translation_only", "bilingual_ja_en"];
+  const DEFAULT_BADGE_POSITION = "bottom_right";
+  const BADGE_POSITION_VALUES = [
+    "bottom_right",
+    "bottom_center",
+    "bottom_left",
+    "top_right",
+    "top_center",
+    "top_left",
+  ];
+  const TAB_NAMES = ["input-audio", "models-translation", "glossary-output", "modes", "history", "diagnostics"];
+
+  function normalizeBadgePosition(value) {
+    return BADGE_POSITION_VALUES.indexOf(value) >= 0 ? value : DEFAULT_BADGE_POSITION;
+  }
+
+  function setDefaultLanguageOutputDisplay(mode) {
+    if (LANGUAGE_OUTPUT_VALUES.indexOf(mode) < 0) return;
+    const select = document.getElementById("default-language-output-select");
+    if (select && select.value !== mode) {
+      select.value = mode;
+    }
+    if (state.config) {
+      state.config.default_language_output = mode;
+    }
+  }
 
   function parseNumberOrDefault(raw, fallback) {
     if (raw === null || raw === undefined) return fallback;
@@ -61,6 +86,7 @@
   }
 
   function switchTab(tabName) {
+    if (TAB_NAMES.indexOf(tabName) < 0) return;
     document.querySelectorAll(".tab").forEach(function (btn) {
       btn.classList.toggle("is-active", btn.dataset.tab === tabName);
     });
@@ -107,14 +133,8 @@
       translationText.classList.toggle("status-text--loaded", loaded);
     }
 
-    if (status.default_language_output && LANGUAGE_OUTPUT_VALUES.indexOf(status.default_language_output) >= 0) {
-      const langSelect = document.getElementById("default-language-output");
-      if (langSelect && langSelect.value !== status.default_language_output) {
-        langSelect.value = status.default_language_output;
-      }
-      if (state.config) {
-        state.config.default_language_output = status.default_language_output;
-      }
+    if (status.default_language_output) {
+      setDefaultLanguageOutputDisplay(status.default_language_output);
     }
 
     const alertBanner = document.getElementById("alert-banner");
@@ -386,10 +406,11 @@
     renderDevices(state.devices, cfg.input_device_name || "");
 
     document.getElementById("startup-enabled").checked = Boolean(cfg.startup_enabled);
+    document.getElementById("badge-position-select").value = normalizeBadgePosition(cfg.badge_position);
     document.getElementById("model-path").value = cfg.model_path || "";
     document.getElementById("translation-model-path").value = cfg.translation_model_path || "";
     document.getElementById("llama-server-path").value = cfg.llama_server_path || "";
-    document.getElementById("default-language-output").value = cfg.default_language_output || "japanese_only";
+    document.getElementById("default-language-output-select").value = cfg.default_language_output || "japanese_only";
     document.getElementById("translation-target-lang").value =
       cfg.translation_target_lang || DEFAULT_TRANSLATION_TARGET_LANG;
     document.getElementById("glossary-path").value = cfg.glossary_path || "";
@@ -439,11 +460,12 @@
 
     base.input_device_name = selectedDevice ? selectedDevice : null;
     base.startup_enabled = document.getElementById("startup-enabled").checked;
+    base.badge_position = normalizeBadgePosition(document.getElementById("badge-position-select").value);
     base.model_path = document.getElementById("model-path").value.trim();
     base.translation_model_path = document.getElementById("translation-model-path").value.trim();
     const llamaServerPath = document.getElementById("llama-server-path").value.trim();
     base.llama_server_path = llamaServerPath ? llamaServerPath : null;
-    base.default_language_output = document.getElementById("default-language-output").value;
+    base.default_language_output = document.getElementById("default-language-output-select").value;
     const targetLangEl = document.getElementById("translation-target-lang");
     const resolvedTargetLang = targetLangEl.value.trim() || DEFAULT_TRANSLATION_TARGET_LANG;
     targetLangEl.value = resolvedTargetLang;
@@ -695,16 +717,24 @@
 
   async function handleUnloadTranslationModel() {
     try {
-      await invoke("unload_translation_model");
+      const updated = await invoke("unload_translation_model");
+      setDefaultLanguageOutputDisplay(
+        updated && updated.default_language_output ? updated.default_language_output : "japanese_only"
+      );
       renderStatus(await invoke("get_status"));
-      setFeedback("翻訳モデルを停止しました (llama-server 終了)", false);
+      setFeedback("翻訳モデルを停止しました (llama-server 終了・既定出力言語を「日本語のみ」に戻しました)", false);
     } catch (err) {
+      try {
+        renderStatus(await invoke("get_status"));
+      } catch (_ignored) {
+        // keep the original error visible
+      }
       setFeedback("翻訳モデル停止失敗: " + String(err), true);
     }
   }
 
   async function handleDefaultLanguageOutputChange() {
-    const select = document.getElementById("default-language-output");
+    const select = document.getElementById("default-language-output-select");
     if (!select || LANGUAGE_OUTPUT_VALUES.indexOf(select.value) < 0) return;
     try {
       const saved = await invoke("set_default_language_output", { mode: select.value });
@@ -956,7 +986,7 @@
     document.getElementById("unload-translation-model-btn").addEventListener("click", function () {
       void handleUnloadTranslationModel();
     });
-    document.getElementById("default-language-output").addEventListener("change", function () {
+    document.getElementById("default-language-output-select").addEventListener("change", function () {
       void handleDefaultLanguageOutputChange();
     });
     document.getElementById("hotkey-input").addEventListener("click", function () {

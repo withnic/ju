@@ -92,13 +92,13 @@
 
 ### Phase 7: UI/UX 改善実装・検証
 
-- [ ] `BadgePosition`（6 バリアント、既定 `BottomRight`）と `AppConfig.badge_position`（`#[serde(default)]`）が定義され、既存 `config.json` の後方互換デシリアライズおよび全 6 バリアントの往復シリアライズが単体テストで確認されていること
-- [ ] `compute_badge_position` が 6 箇所（右下 / 真ん中下 / 左下 / 右上 / 真ん中上 / 左上）すべての正しい座標を算出し、`badge_width > work_area_width` 等の境界ケースでも安全に計算できることが単体テストで確認されていること
-- [ ] `AppController::unload_translation_model` 実行時に `default_language_output` が `JapaneseOnly` へ自動復帰して永続化され、既に `JapaneseOnly` のときも正常終了し、各 `mode_behaviors` の個別設定は破壊しないことが結合テストで確認されていること
-- [ ] `AppController::save_config` で `translation_model_path` を空にして保存した際、翻訳エンジンがアンロードされ `default_language_output` が `JapaneseOnly` に正規化・永続化されること、および `badge_position` の変更が保存・`get_diagnostics` 反映されることが結合テストで確認されていること
-- [ ] 設定画面（`ui/index.html`, `ui/app.js`, `ui/styles.css`）のタブが「入力・オーディオ」「モデル・翻訳」「辞書・後処理・出力」「モード別ルール」「履歴 (20)」「診断」に整理され、翻訳モデルと出力言語が同一タブ近くに配置され、`#badge-position-select` から 6 箇所選択でき、`textContent` のみで XSS が防止されていること
-- [ ] トレイの「設定を開く」が `input-audio` タブを開き、言語切替・停止時にトレイチェック状態と UI が同期すること
-- [ ] `reifu hook verify` がエラー 0 で完了し、`BLOCKED_REPORT.md` が生成されていないこと
+- [x] `BadgePosition`（6 バリアント、既定 `BottomRight`）と `AppConfig.badge_position`（`#[serde(default)]`）が定義され、既存 `config.json` の後方互換デシリアライズおよび全 6 バリアントの往復シリアライズが単体テストで確認されていること
+- [x] `compute_badge_position` が 6 箇所（右下 / 真ん中下 / 左下 / 右上 / 真ん中上 / 左上）すべての正しい座標を算出し、`badge_width > work_area_width` 等の境界ケースでも安全に計算できることが単体テストで確認されていること
+- [x] `AppController::unload_translation_model` 実行時に `default_language_output` が `JapaneseOnly` へ自動復帰して永続化され、既に `JapaneseOnly` のときも正常終了し、各 `mode_behaviors` の個別設定は破壊しないことが結合テストで確認されていること
+- [x] `AppController::save_config` で `translation_model_path` を空にして保存した際、翻訳エンジンがアンロードされ `default_language_output` が `JapaneseOnly` に正規化・永続化されること、および `badge_position` の変更が保存・`get_diagnostics` 反映されることが結合テストで確認されていること
+- [x] 設定画面（`ui/index.html`, `ui/app.js`, `ui/styles.css`）のタブが「入力・オーディオ」「モデル・翻訳」「辞書・後処理・出力」「モード別ルール」「履歴 (20)」「診断」に整理され、翻訳モデルと出力言語が同一タブ近くに配置され、`#badge-position-select` から 6 箇所選択でき、`textContent` のみで XSS が防止されていること
+- [x] トレイの「設定を開く」が `input-audio` タブを開き、言語切替・停止時にトレイチェック状態と UI が同期すること
+- [x] `reifu hook verify` がエラー 0 で完了し、`BLOCKED_REPORT.md` が生成されていないこと
 
 ### 手動確認項目（実機環境）
 

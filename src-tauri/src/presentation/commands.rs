@@ -14,7 +14,8 @@ use crate::infra::orchestrator::{AppState, Orchestrator};
 use crate::infra::os_adapter::parse_hotkey_binding;
 use crate::infra::whisper_engine::ComputeBackend;
 use crate::presentation::badge::{
-    badge_view_model_from_state, BadgeViewModel, BADGE_STATE_EVENT, STATUS_UPDATED_EVENT,
+    badge_view_model_from_state, position_badge_window, BadgeViewModel, BADGE_STATE_EVENT,
+    STATUS_UPDATED_EVENT,
 };
 use crate::presentation::mask_sensitive_text;
 use crate::presentation::tray::sync_language_output_checks;
@@ -122,7 +123,16 @@ impl AppController {
     }
 
     /// Validates and persists `new_config`, syncing OS startup, hotkey, and glossary watchers.
-    pub fn save_config(&self, new_config: AppConfig) -> JuResult<AppConfig> {
+    ///
+    /// When `translation_model_path` is empty, a non-Japanese `default_language_output` is
+    /// normalized to [`LanguageOutputMode::JapaneseOnly`] before persisting (translation
+    /// cannot run without a model). Per-mode `mode_behaviors` overrides are left untouched.
+    pub fn save_config(&self, mut new_config: AppConfig) -> JuResult<AppConfig> {
+        if new_config.translation_model_path.trim().is_empty()
+            && new_config.default_language_output != LanguageOutputMode::JapaneseOnly
+        {
+            new_config.default_language_output = LanguageOutputMode::JapaneseOnly;
+        }
         validate_config(&new_config)?;
         parse_hotkey_binding(&new_config.hotkey)?;
 
@@ -272,8 +282,30 @@ impl AppController {
         res
     }
 
-    /// Stops the `llama-server` child process and releases the translation model.
-    pub fn unload_translation_model(&self) {
+    /// Stops the `llama-server` child process and releases the translation model, then
+    /// switches the global `default_language_output` back to [`LanguageOutputMode::JapaneseOnly`]
+    /// (persisted to `config.json`) so the next recording does not fail on a missing model.
+    ///
+    /// Per-mode `mode_behaviors` overrides are intentionally left untouched.
+    /// Returns the (possibly updated) active configuration.
+    pub fn unload_translation_model(&self) -> JuResult<AppConfig> {
+        self.orchestrator.unload_translation_model();
+        let mut config = self.orchestrator.config();
+        if config.default_language_output == LanguageOutputMode::JapaneseOnly {
+            return Ok(config);
+        }
+        config.default_language_output = LanguageOutputMode::JapaneseOnly;
+        if let Err(err) = self.orchestrator.update_config(config.clone()) {
+            self.orchestrator
+                .record_error(mask_sensitive_text(&err.to_string(), &self.home_dirs));
+            return Err(err);
+        }
+        Ok(config)
+    }
+
+    /// Stops the `llama-server` child process on application shutdown without touching
+    /// the persisted configuration.
+    pub fn shutdown_translation_engine(&self) {
         self.orchestrator.unload_translation_model();
     }
 
@@ -378,6 +410,7 @@ impl AppController {
             format!("glossary_terms: {}", glossary.terms.len()),
             format!("glossary_modes: {}", glossary.app_modes.len()),
             format!("trigger_mode: {:?}", config.trigger_mode),
+            format!("badge_position: {:?}", config.badge_position),
             format!("default_output: {:?}", config.default_output_destination),
             format!(
                 "allow_external_endpoints: {}",
@@ -468,6 +501,7 @@ pub fn save_config(
     let saved = controller
         .save_config(config)
         .map_err(|err| map_cmd_err(err, controller.home_dirs()))?;
+    position_badge_window(&app, &saved.badge_position);
     emit_status_events(&app, &controller);
     Ok(saved)
 }
@@ -501,9 +535,17 @@ pub async fn reload_translation_model(
 }
 
 #[tauri::command]
-pub fn unload_translation_model(app: AppHandle, controller: State<'_, Arc<AppController>>) {
-    controller.unload_translation_model();
+pub fn unload_translation_model(
+    app: AppHandle,
+    controller: State<'_, Arc<AppController>>,
+) -> Result<AppConfig, String> {
+    let res = controller
+        .unload_translation_model()
+        .map_err(|err| map_cmd_err(err, controller.home_dirs()));
+    let applied = controller.get_config().default_language_output;
+    sync_language_output_checks(&app, &applied, true);
     emit_status_events(&app, &controller);
+    res
 }
 
 #[tauri::command]

@@ -298,7 +298,7 @@ pub fn run() -> JuResult<()> {
 
             app.manage(Arc::clone(&controller));
             presentation::tray::setup_tray(app)?;
-            position_badge_window(app.handle());
+            position_badge_window(app.handle(), &config.badge_position);
             emit_status_events(app.handle(), &controller);
             spawn_initial_translation_model_load(app.handle().clone(), Arc::clone(&controller));
 
@@ -340,7 +340,7 @@ pub fn run() -> JuResult<()> {
             // Resident threads keep `Arc<Orchestrator>` alive, so `Drop` never runs on exit;
             // stop the `llama-server` child process explicitly.
             if let Some(controller) = app_handle.try_state::<Arc<AppController>>() {
-                controller.unload_translation_model();
+                controller.shutdown_translation_engine();
             }
         }
     });

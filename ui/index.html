@@ -30,17 +30,18 @@
     </div>
 
     <nav class="tabs" role="tablist" aria-label="設定セクション">
-      <button type="button" class="tab is-active" data-tab="general">一般・モデル・辞書</button>
-      <button type="button" class="tab" data-tab="audio-output">録音・後処理・出力</button>
+      <button type="button" class="tab is-active" data-tab="input-audio">入力・オーディオ</button>
+      <button type="button" class="tab" data-tab="models-translation">モデル・翻訳</button>
+      <button type="button" class="tab" data-tab="glossary-output">辞書・後処理・出力</button>
       <button type="button" class="tab" data-tab="modes">モード別ルール</button>
       <button type="button" class="tab" data-tab="history">履歴 (20)</button>
       <button type="button" class="tab" data-tab="diagnostics">診断</button>
     </nav>
 
     <main class="content">
-      <section id="tab-general" class="tab-panel is-active">
+      <section id="tab-input-audio" class="tab-panel is-active">
         <div class="card">
-          <h2>オーディオ入力・スタートアップ</h2>
+          <h2>オーディオ入力</h2>
           <div class="form-grid">
             <label class="field">
               <span>入力マイクデバイス</span>
@@ -49,13 +50,63 @@
                 <button id="refresh-devices-btn" type="button" class="btn">再読込</button>
               </div>
             </label>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2>ホットキー・録音ガード</h2>
+          <div class="form-grid two-col">
+            <label class="field">
+              <span>グローバルホットキー</span>
+              <div class="row">
+                <input id="hotkey-input" type="text" readonly value="Alt+Space" placeholder="クリックしてキーを押す (例: Alt+Space)" />
+                <button id="record-hotkey-btn" type="button" class="btn">キーを記録</button>
+                <button id="reset-hotkey-btn" type="button" class="btn btn--secondary">既定</button>
+              </div>
+              <p id="hotkey-hint" class="hint">入力欄または「キーを記録」を押してから、登録したいキー（Ctrl / Alt / Shift 単体も可）を押してください（Esc でキャンセル）。</p>
+            </label>
+            <label class="field">
+              <span>トリガー方式</span>
+              <select id="trigger-mode-select">
+                <option value="hold">Hold (長押し)</option>
+                <option value="toggle">Toggle (押下切替)</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>最小発話時間 (ms: 50〜10000)</span>
+              <input id="min-duration-ms" type="number" min="50" max="10000" step="10" value="250" />
+            </label>
+            <label class="field">
+              <span>無音 RMS 閾値 (0.0〜1.0)</span>
+              <input id="silence-rms-threshold" type="number" min="0" max="1" step="0.001" value="0.01" />
+            </label>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2>状態バッジ・スタートアップ</h2>
+          <div class="form-grid two-col">
+            <label class="field">
+              <span>状態バッジの表示位置</span>
+              <select id="badge-position-select">
+                <option value="bottom_right">右下</option>
+                <option value="bottom_center">真ん中下</option>
+                <option value="bottom_left">左下</option>
+                <option value="top_right">右上</option>
+                <option value="top_center">真ん中上</option>
+                <option value="top_left">左上</option>
+              </select>
+            </label>
             <label class="field checkbox-field">
               <input id="startup-enabled" type="checkbox" />
               <span>Windows スタートアップに自動登録する (HKCU)</span>
             </label>
           </div>
+          <p class="hint">表示位置は「設定を保存」ですぐにバッジへ反映されます（プライマリモニタの作業領域が基準）。</p>
         </div>
+      </section>
 
+      <section id="tab-models-translation" class="tab-panel">
         <div class="card">
           <h2>Whisper モデル (GGML .bin)</h2>
           <div class="form-grid">
@@ -91,10 +142,31 @@
               </div>
             </label>
             <p id="translation-model-status-text" class="hint">翻訳モデル状態: 未読込</p>
-            <p class="notice">翻訳モデルを読み込むと、裏側で PC 内部専用（<code>127.0.0.1</code>・空きポート自動選択）の <code>llama-server</code> が自動起動します。不要なときは『停止』ボタンで即座に終了でき、<code>ju</code> 終了時にも自動停止します。</p>
+            <p class="notice">翻訳モデルを読み込むと、裏側で PC 内部専用（<code>127.0.0.1</code>・空きポート自動選択）の <code>llama-server</code> が自動起動します。不要なときは『停止』ボタンで即座に終了でき、<code>ju</code> 終了時にも自動停止します。停止すると全体の既定出力言語は「日本語のみ」に戻ります。</p>
           </div>
         </div>
 
+        <div class="card">
+          <h2>出力言語・翻訳</h2>
+          <div class="form-grid two-col">
+            <label class="field">
+              <span>全体の既定出力言語</span>
+              <select id="default-language-output-select">
+                <option value="japanese_only">日本語のみ</option>
+                <option value="english_translation_only">英語のみ</option>
+                <option value="bilingual_ja_en">日英同時</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>翻訳ターゲット言語 (既定: en)</span>
+              <input id="translation-target-lang" type="text" maxlength="16" value="en" placeholder="en" />
+            </label>
+          </div>
+          <p class="hint">モード別ルールに一致しないアプリではこの既定出力言語を使います。タスクトレイからも切り替えられます。翻訳モデルのパスが空のときは「日本語のみ」で保存されます。</p>
+        </div>
+      </section>
+
+      <section id="tab-glossary-output" class="tab-panel">
         <div class="card">
           <h2>Toranomaki 辞書 (voice-glossary.yaml)</h2>
           <div class="form-grid">
@@ -107,38 +179,6 @@
             </label>
             <p id="glossary-summary-text" class="hint">辞書未読込</p>
             <ul id="glossary-modes-list" class="chip-list"></ul>
-          </div>
-        </div>
-      </section>
-
-      <section id="tab-audio-output" class="tab-panel">
-        <div class="card">
-          <h2>ホットキー・録音ガード</h2>
-          <div class="form-grid two-col">
-            <label class="field">
-              <span>グローバルホットキー</span>
-              <div class="row">
-                <input id="hotkey-input" type="text" readonly value="Alt+Space" placeholder="クリックしてキーを押す (例: Alt+Space)" />
-                <button id="record-hotkey-btn" type="button" class="btn">キーを記録</button>
-                <button id="reset-hotkey-btn" type="button" class="btn btn--secondary">既定</button>
-              </div>
-              <p id="hotkey-hint" class="hint">入力欄または「キーを記録」を押してから、登録したいキー（Ctrl / Alt / Shift 単体も可）を押してください（Esc でキャンセル）。</p>
-            </label>
-            <label class="field">
-              <span>トリガー方式</span>
-              <select id="trigger-mode-select">
-                <option value="hold">Hold (長押し)</option>
-                <option value="toggle">Toggle (押下切替)</option>
-              </select>
-            </label>
-            <label class="field">
-              <span>最小発話時間 (ms: 50〜10000)</span>
-              <input id="min-duration-ms" type="number" min="50" max="10000" step="10" value="250" />
-            </label>
-            <label class="field">
-              <span>無音 RMS 閾値 (0.0〜1.0)</span>
-              <input id="silence-rms-threshold" type="number" min="0" max="1" step="0.001" value="0.01" />
-            </label>
           </div>
         </div>
 
@@ -164,25 +204,6 @@
               <textarea id="wsl-processes" rows="3"></textarea>
             </label>
           </div>
-        </div>
-
-        <div class="card">
-          <h2>出力言語・翻訳</h2>
-          <div class="form-grid two-col">
-            <label class="field">
-              <span>全体の既定出力言語</span>
-              <select id="default-language-output">
-                <option value="japanese_only">日本語のみ</option>
-                <option value="english_translation_only">英語のみ</option>
-                <option value="bilingual_ja_en">日英同時</option>
-              </select>
-            </label>
-            <label class="field">
-              <span>翻訳ターゲット言語 (既定: en)</span>
-              <input id="translation-target-lang" type="text" maxlength="16" value="en" placeholder="en" />
-            </label>
-          </div>
-          <p class="hint">モード別ルールに一致しないアプリではこの既定出力言語を使います。タスクトレイからも切り替えられます。</p>
         </div>
 
         <div class="card">

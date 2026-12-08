@@ -40,6 +40,19 @@ pub enum OutputDestination {
     Both,
 }
 
+/// Screen anchor of the always-on-top status badge within the primary monitor work area.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum BadgePosition {
+    #[default]
+    BottomRight,
+    BottomCenter,
+    BottomLeft,
+    TopRight,
+    TopCenter,
+    TopLeft,
+}
+
 /// Default translation target language.
 pub const DEFAULT_TRANSLATION_TARGET_LANG: &str = "en";
 
@@ -108,6 +121,9 @@ pub struct AppConfig {
     pub clipboard_restore_delay_ms: u64,
     pub wsl_terminal_processes: Vec<String>,
     pub mode_behaviors: Vec<ModeBehavior>,
+    /// Where the status badge window is anchored on screen.
+    #[serde(default)]
+    pub badge_position: BadgePosition,
 }
 
 impl Default for AppConfig {
@@ -148,6 +164,7 @@ impl Default for AppConfig {
                 "conhost.exe".to_string(),
             ],
             mode_behaviors: Vec::new(),
+            badge_position: BadgePosition::BottomRight,
         }
     }
 }

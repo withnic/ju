@@ -124,7 +124,7 @@ pub struct AppConfig {
     pub min_duration_ms: u64,
     pub silence_rms_threshold: f32,
     pub filler_words: Vec<String>,
-    pub default_language_output: LanguageOutputMode, // 既定 JapaneseOnly
+    pub default_language_output: LanguageOutputMode, // 既定 JapaneseOnly。翻訳モデル停止時・translation_model_path が空での保存時は JapaneseOnly へ自動で戻す（mode_behaviors の個別設定は変えない）
     pub translation_target_lang: String,             // 既定 "en"
     pub default_output_destination: OutputDestination, // 既定 ActiveWindowPaste
     pub default_endpoint_url: Option<String>,

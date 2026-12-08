@@ -163,6 +163,9 @@ impl Harness {
     fn configure(&self, language_output: LanguageOutputMode, destination: OutputDestination) {
         let mut cfg = self.controller.get_config();
         cfg.model_path = self.write_gguf("whisper.gguf");
+        // Non-Japanese default output requires a configured translation model path
+        // (otherwise `save_config` normalizes it back to JapaneseOnly).
+        cfg.translation_model_path = self.write_gguf("plamo-mock.gguf");
         cfg.glossary_path = "voice-glossary.yaml".to_string();
         cfg.restore_clipboard = false;
         cfg.default_language_output = language_output;
@@ -442,8 +445,13 @@ fn scenario6_language_switch_unload_validation_and_diagnostics_masking() {
     assert_eq!(h.orchestrator.state(), AppState::Idle);
 
     // Explicit unload returns to not-loaded.
-    h.controller.unload_translation_model();
+    let after_unload = h.controller.unload_translation_model().expect("unload");
     assert!(!h.controller.get_status().translation_model_loaded);
+    // Phase 7: unloading reverts the global default output to JapaneseOnly.
+    assert_eq!(
+        after_unload.default_language_output,
+        LanguageOutputMode::JapaneseOnly
+    );
 
     // Reload, then saving an empty translation_model_path unloads automatically.
     h.controller.reload_translation_model().expect("reload");
@@ -498,6 +506,7 @@ fn scenario6_language_switch_unload_validation_and_diagnostics_masking() {
 
     // Diagnostics include masked translation paths/state but never transcripts or translations.
     let mut diag_cfg = baseline;
+    diag_cfg.default_language_output = LanguageOutputMode::BilingualJaEn;
     diag_cfg.translation_model_path = r"C:\Users\me\models\plamo.gguf".to_string();
     diag_cfg.llama_server_path = Some(r"C:\Users\me\bin\llama-server.exe".to_string());
     h.orchestrator.update_config(diag_cfg).expect("update");

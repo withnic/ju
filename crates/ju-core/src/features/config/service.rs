@@ -258,8 +258,46 @@ pub fn serialize_history_json(records: &[TranscriptionRecord]) -> JuResult<Strin
 mod tests {
     use super::*;
     use crate::features::config::model::{
-        LanguageOutputMode, OutputDestination, RecordingTriggerMode,
+        BadgePosition, LanguageOutputMode, OutputDestination, RecordingTriggerMode,
     };
+
+    #[test]
+    fn legacy_config_without_badge_position_defaults_to_bottom_right() {
+        let legacy_json = r#"{ "model_path": "models/custom.gguf", "hotkey": "Alt+Space" }"#;
+        let parsed = parse_config_json(legacy_json).expect("legacy JSON should deserialize");
+        assert_eq!(parsed.badge_position, BadgePosition::BottomRight);
+        assert_eq!(
+            AppConfig::default().badge_position,
+            BadgePosition::BottomRight
+        );
+    }
+
+    #[test]
+    fn badge_position_round_trips_all_variants_and_rejects_unknown() {
+        for (variant, wire) in [
+            (BadgePosition::BottomRight, "bottom_right"),
+            (BadgePosition::BottomCenter, "bottom_center"),
+            (BadgePosition::BottomLeft, "bottom_left"),
+            (BadgePosition::TopRight, "top_right"),
+            (BadgePosition::TopCenter, "top_center"),
+            (BadgePosition::TopLeft, "top_left"),
+        ] {
+            let config = AppConfig {
+                badge_position: variant.clone(),
+                ..AppConfig::default()
+            };
+            let json = serialize_config_json(&config).expect("serialize");
+            assert!(json.contains(&format!("\"badge_position\": \"{wire}\"")));
+            let parsed = parse_config_json(&json).expect("parse");
+            assert_eq!(parsed.badge_position, variant);
+        }
+
+        let invalid = r#"{ "badge_position": "middle" }"#;
+        assert!(matches!(
+            parse_config_json(invalid),
+            Err(JuError::ValidationError(_))
+        ));
+    }
 
     #[test]
     fn default_config_is_valid_and_has_safe_defaults() {
