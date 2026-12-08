@@ -26,6 +26,7 @@ use crate::infra::os_adapter::{
     TokioDelayScheduler,
 };
 use crate::infra::storage::AppStorage;
+use crate::infra::translation_engine::LlamaServerTranslationEngine;
 use crate::infra::whisper_engine::WhisperRsEngine;
 use crate::infra::SystemClock;
 use crate::presentation::badge::position_badge_window;
@@ -183,6 +184,7 @@ pub fn run() -> JuResult<()> {
                 Arc::new(ReqwestEndpointClient::new().map_err(|e| e.to_string())?);
             let audio_capture = Arc::new(Mutex::new(CpalAudioCapture::new()));
             let whisper_engine = Arc::new(Mutex::new(WhisperRsEngine::new()));
+            let translation_engine = Arc::new(Mutex::new(LlamaServerTranslationEngine::new()));
             let os_adapter = Arc::new(NativeOsAdapter::new());
             let clock = Arc::new(SystemClock::new());
 
@@ -193,6 +195,7 @@ pub fn run() -> JuResult<()> {
                     initial_glossary,
                     audio_capture,
                     whisper_engine,
+                    translation_engine,
                     os_adapter,
                     endpoint_client,
                     delay_scheduler,

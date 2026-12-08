@@ -2370,6 +2370,7 @@ dependencies = [
  "arboard",
  "cpal",
  "enigo",
+ "getrandom 0.3.4",
  "global-hotkey",
  "ju-core",
  "notify",

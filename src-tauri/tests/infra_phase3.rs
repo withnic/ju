@@ -10,6 +10,7 @@ use ju::infra::os_adapter::{
     HotkeyKeyEvent, ManualDelayScheduler, MockOsAdapter, OsAdapter,
 };
 use ju::infra::storage::AppStorage;
+use ju::infra::translation_engine::{MockTranslationEngine, TranslationEngine};
 use ju::infra::whisper_engine::{MockWhisperEngine, WhisperEngine};
 use ju_core::features::audio::model::{AudioMetadata, AudioSkipReason};
 use ju_core::features::audio::service::TARGET_SAMPLE_RATE_HZ;
@@ -72,6 +73,7 @@ fn create_dummy_model_file(dir: &TempDir) -> String {
 struct TestInfraDeps {
     audio: Arc<Mutex<dyn AudioCapture>>,
     whisper: Arc<Mutex<dyn WhisperEngine>>,
+    translation: Arc<Mutex<dyn TranslationEngine>>,
     os_adapter: Arc<dyn OsAdapter>,
     endpoint_client: Arc<dyn EndpointClient>,
     delay_scheduler: Arc<dyn DelayScheduler>,
@@ -92,6 +94,7 @@ fn build_orchestrator(
         glossary,
         deps.audio,
         deps.whisper,
+        deps.translation,
         deps.os_adapter,
         deps.endpoint_client,
         deps.delay_scheduler,
@@ -140,6 +143,7 @@ fn wsl_terminal_and_msrdc_paste_switching_with_delayed_clipboard_restore() {
         TestInfraDeps {
             audio,
             whisper,
+            translation: Arc::new(Mutex::new(MockTranslationEngine::new(""))),
             os_adapter: os.clone(),
             endpoint_client: endpoint,
             delay_scheduler: scheduler.clone(),
@@ -262,8 +266,10 @@ async fn reqwest_client_enforces_loopback_policy_disables_redirects_and_posts_pa
         timestamp: "2026-12-07T00:00:00.000Z".to_string(),
         active_app: "Code.exe".to_string(),
         mode_name: Some("プログラミング".to_string()),
+        source_text: "テスト出力".to_string(),
         text: "テスト出力".to_string(),
         translated_text: Some("Test output".to_string()),
+        target_lang: Some("en".to_string()),
         audio: AudioMetadata {
             duration_ms: 500,
             rms_db: -12.0,
@@ -434,6 +440,7 @@ async fn orchestrator_http_failure_does_not_block_paste_or_idle_recovery() {
         TestInfraDeps {
             audio,
             whisper,
+            translation: Arc::new(Mutex::new(MockTranslationEngine::new(""))),
             os_adapter: os.clone(),
             endpoint_client: endpoint,
             delay_scheduler: scheduler,
@@ -531,6 +538,9 @@ terms:
     let mut mock_whisper = MockWhisperEngine::new("えーと、じゅを起動します。", "Start ju.");
     mock_whisper.load_model(&model_path).expect("load model");
     let whisper = Arc::new(Mutex::new(mock_whisper));
+    let mut mock_translation = MockTranslationEngine::new("Start ju.");
+    mock_translation.mark_loaded("plamo-mock.gguf");
+    let translation = Arc::new(Mutex::new(mock_translation));
     let endpoint = Arc::new(MockEndpointClient::new());
     let clock = Arc::new(AdvancingClock::new(10_000));
 
@@ -541,6 +551,7 @@ terms:
         TestInfraDeps {
             audio: audio.clone(),
             whisper: whisper.clone(),
+            translation: translation.clone(),
             os_adapter: os.clone(),
             endpoint_client: endpoint.clone(),
             delay_scheduler: scheduler.clone(),
@@ -593,7 +604,14 @@ terms:
         .expect("lock whisper")
         .recorded_requests()
         .len();
-    assert_eq!(requests, 2); // transcribe + translate_to_english
+    assert_eq!(requests, 1); // transcribe only (translation goes through PLaMo)
+    let translation_requests = translation
+        .lock()
+        .expect("lock translation")
+        .recorded_requests();
+    assert_eq!(translation_requests.len(), 1);
+    assert_eq!(translation_requests[0].source_text, "juを起動します");
+    assert_eq!(translation_requests[0].target_lang, "en");
     assert_eq!(endpoint.recorded_calls().len(), 1);
     assert_eq!(
         endpoint.recorded_calls()[0].url,
@@ -632,7 +650,7 @@ terms:
             .expect("lock whisper")
             .recorded_requests()
             .len(),
-        2
+        1
     );
     assert_eq!(orchestrator.history().expect("history").len(), 1);
 
@@ -714,6 +732,7 @@ fn hotkey_start_failure_resets_adapter_and_recovers_in_toggle_and_hold_modes() {
         TestInfraDeps {
             audio,
             whisper,
+            translation: Arc::new(Mutex::new(MockTranslationEngine::new(""))),
             os_adapter: os,
             endpoint_client: endpoint,
             delay_scheduler: scheduler,

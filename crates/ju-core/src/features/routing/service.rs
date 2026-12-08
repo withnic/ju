@@ -42,20 +42,28 @@ pub fn resolve_paste_shortcut(
 }
 
 /// Builds an [`EndpointPayload`] stamped with the injected [`Clock`].
+///
+/// `source_text` is the post-processed Japanese text, `text` the final formatted
+/// output, and `target_lang` is `Some` only when translation was performed.
+#[allow(clippy::too_many_arguments)]
 pub fn build_endpoint_payload(
     clock: &dyn Clock,
     active_app: impl Into<String>,
     mode_name: Option<String>,
+    source_text: impl Into<String>,
     text: impl Into<String>,
     translated_text: Option<String>,
+    target_lang: Option<String>,
     audio: AudioMetadata,
 ) -> EndpointPayload {
     EndpointPayload {
         timestamp: clock.now_iso(),
         active_app: active_app.into(),
         mode_name,
+        source_text: source_text.into(),
         text: text.into(),
         translated_text,
+        target_lang,
         audio,
     }
 }
@@ -69,8 +77,10 @@ pub fn build_output_plan(
     behavior: &ModeBehavior,
     active_app: &str,
     matched_mode: Option<String>,
+    source_text: String,
     final_text: String,
     translated_text: Option<String>,
+    target_lang: Option<String>,
     audio: AudioMetadata,
     target_os: TargetOs,
 ) -> OutputPlan {
@@ -90,8 +100,10 @@ pub fn build_output_plan(
         clock,
         active_app,
         matched_mode,
+        source_text,
         final_text,
         translated_text,
+        target_lang,
         audio,
     );
 
@@ -182,7 +194,9 @@ mod tests {
             "WindowsTerminal.exe",
             Some("プログラミング".to_string()),
             "ハローワールド".to_string(),
-            Some("Hello world".to_string()),
+            "ハローワールド".to_string(),
+            None,
+            None,
             audio.clone(),
             TargetOs::Windows,
         );
@@ -196,8 +210,78 @@ mod tests {
         assert_eq!(plan.payload.timestamp, "2026-12-07T00:00:00Z");
         assert_eq!(plan.payload.active_app, "WindowsTerminal.exe");
         assert_eq!(plan.payload.mode_name.as_deref(), Some("プログラミング"));
+        assert_eq!(plan.payload.source_text, "ハローワールド");
         assert_eq!(plan.payload.text, "ハローワールド");
-        assert_eq!(plan.payload.translated_text.as_deref(), Some("Hello world"));
+        assert_eq!(plan.payload.translated_text, None);
+        assert_eq!(plan.payload.target_lang, None);
         assert_eq!(plan.payload.audio, audio);
+    }
+
+    #[test]
+    fn output_plan_carries_source_text_translation_and_target_lang() {
+        let clock = FixedClock::new("2026-12-08T00:00:00Z", 1_796_688_000_000);
+        let config = AppConfig::default();
+        let behavior = ModeBehavior::default();
+        let audio = AudioMetadata {
+            duration_ms: 900,
+            rms_db: -20.0,
+            normalized_volume: 0.6,
+            estimated_emotion: "joy".to_string(),
+        };
+
+        let plan = build_output_plan(
+            &clock,
+            &config,
+            &behavior,
+            "Code.exe",
+            None,
+            "こんにちは世界".to_string(),
+            "Hello world".to_string(),
+            Some("Hello world".to_string()),
+            Some("en".to_string()),
+            audio.clone(),
+            TargetOs::Windows,
+        );
+
+        assert_eq!(plan.payload.source_text, "こんにちは世界");
+        assert_eq!(plan.payload.text, "Hello world");
+        assert_eq!(plan.payload.translated_text.as_deref(), Some("Hello world"));
+        assert_eq!(plan.payload.target_lang.as_deref(), Some("en"));
+        assert_eq!(plan.payload.audio, audio);
+
+        let json = serde_json::to_value(&plan.payload).expect("payload should serialize");
+        assert_eq!(json["source_text"], "こんにちは世界");
+        assert_eq!(json["target_lang"], "en");
+        assert_eq!(json["audio"]["estimated_emotion"], "joy");
+    }
+
+    #[test]
+    fn endpoint_payload_deserializes_without_new_fields() {
+        let legacy = r#"{
+            "timestamp": "2026-12-07T00:00:00Z",
+            "active_app": "Code.exe",
+            "mode_name": null,
+            "text": "テスト",
+            "translated_text": null,
+            "audio": {"duration_ms": 500, "rms_db": -20.0, "normalized_volume": 0.5, "estimated_emotion": "neutral"}
+        }"#;
+        let payload: EndpointPayload =
+            serde_json::from_str(legacy).expect("legacy payload should deserialize");
+        assert_eq!(payload.source_text, "");
+        assert_eq!(payload.target_lang, None);
+
+        let built = build_endpoint_payload(
+            &FixedClock::new("2026-12-08T00:00:00Z", 0),
+            "Code.exe",
+            None,
+            "日本語",
+            "日本語\nJapanese",
+            Some("Japanese".to_string()),
+            Some("en".to_string()),
+            payload.audio.clone(),
+        );
+        assert_eq!(built.source_text, "日本語");
+        assert_eq!(built.text, "日本語\nJapanese");
+        assert_eq!(built.target_lang.as_deref(), Some("en"));
     }
 }

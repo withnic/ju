@@ -17,8 +17,15 @@ pub struct EndpointPayload {
     pub timestamp: String,
     pub active_app: String,
     pub mode_name: Option<String>,
+    /// Post-processed Japanese text (fillers removed, glossary applied, period stripped).
+    #[serde(default)]
+    pub source_text: String,
+    /// Final formatted output text (as pasted).
     pub text: String,
     pub translated_text: Option<String>,
+    /// Translation target language when translation ran, otherwise `None`.
+    #[serde(default)]
+    pub target_lang: Option<String>,
     pub audio: AudioMetadata,
 }
 

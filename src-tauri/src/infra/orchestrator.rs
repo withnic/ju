@@ -7,13 +7,16 @@ use ju_core::features::audio::service::analyze_pcm;
 use ju_core::features::config::model::{
     AppConfig, LanguageOutputMode, OutputDestination, TranscriptionRecord,
 };
-use ju_core::features::config::service::{resolve_mode_behavior, validate_config};
+use ju_core::features::config::service::{
+    resolve_mode_behavior, resolve_translation_target_lang, validate_config,
+};
 use ju_core::features::glossary::model::VoiceGlossary;
 use ju_core::features::glossary::service::resolve_mode;
-use ju_core::features::pipeline::model::{PipelineInput, SkipReason};
-use ju_core::features::pipeline::service::run_pipeline;
+use ju_core::features::pipeline::model::SkipReason;
+use ju_core::features::pipeline::service::{format_language_output, prepare_japanese_text};
 use ju_core::features::routing::model::OutputPlan;
 use ju_core::features::routing::service::build_output_plan;
+use ju_core::features::translation::model::TranslationRequest;
 use ju_core::shared::clock::Clock;
 use ju_core::shared::error::{JuError, JuResult};
 use serde::{Deserialize, Serialize};
@@ -26,6 +29,7 @@ use crate::infra::os_adapter::{
     HotkeyTriggerAdapter, OsAdapter,
 };
 use crate::infra::storage::AppStorage;
+use crate::infra::translation_engine::TranslationEngine;
 use crate::infra::whisper_engine::{ComputeBackend, WhisperEngine};
 
 /// Observable runtime state machine of the [`Orchestrator`] (used by tray and status badge UI).
@@ -84,11 +88,12 @@ fn set_last_error(slot: &Arc<Mutex<Option<String>>>, message: String) {
 }
 
 /// Coordinates recording, audio analysis, Whisper inference, Core post-processing,
-/// output routing (paste + async HTTP POST), and history persistence.
+/// PLaMo translation, output routing (paste + async HTTP POST), and history persistence.
 pub struct Orchestrator {
     storage: AppStorage,
     audio_capture: Arc<Mutex<dyn AudioCapture>>,
     whisper_engine: Arc<Mutex<dyn WhisperEngine>>,
+    translation_engine: Arc<Mutex<dyn TranslationEngine>>,
     os_adapter: Arc<dyn OsAdapter>,
     endpoint_client: Arc<dyn EndpointClient>,
     delay_scheduler: Arc<dyn DelayScheduler>,
@@ -114,6 +119,7 @@ impl Orchestrator {
         initial_glossary: VoiceGlossary,
         audio_capture: Arc<Mutex<dyn AudioCapture>>,
         whisper_engine: Arc<Mutex<dyn WhisperEngine>>,
+        translation_engine: Arc<Mutex<dyn TranslationEngine>>,
         os_adapter: Arc<dyn OsAdapter>,
         endpoint_client: Arc<dyn EndpointClient>,
         delay_scheduler: Arc<dyn DelayScheduler>,
@@ -126,6 +132,7 @@ impl Orchestrator {
             storage,
             audio_capture,
             whisper_engine,
+            translation_engine,
             os_adapter,
             endpoint_client,
             delay_scheduler,
@@ -272,6 +279,71 @@ impl Orchestrator {
                 Err(err)
             }
         }
+    }
+
+    /// Loads the PLaMo translation GGUF model and starts its `llama-server` process.
+    ///
+    /// Any previously running translation server is stopped first. On failure the error is
+    /// recorded and the state transitions to [`AppState::Error`].
+    pub fn load_translation_model(
+        &self,
+        model_path: &str,
+        llama_server_path: Option<&str>,
+    ) -> JuResult<()> {
+        let res = {
+            let mut engine = self.translation_engine.lock().map_err(|_| {
+                JuError::InferenceError("translation engine lock poisoned".to_string())
+            })?;
+            engine.load_model(model_path, llama_server_path)
+        };
+        match res {
+            Ok(()) => {
+                self.clear_error();
+                Ok(())
+            }
+            Err(err) => {
+                self.fail_with_error(&err);
+                Err(err)
+            }
+        }
+    }
+
+    /// Reloads the translation model using the current `translation_model_path` and
+    /// `llama_server_path` from [`AppConfig`] (restarting `llama-server`).
+    pub fn reload_translation_model(&self) -> JuResult<()> {
+        let config = self.config();
+        if config.translation_model_path.trim().is_empty() {
+            let err =
+                JuError::ValidationError("translation_model_path is not configured".to_string());
+            self.fail_with_error(&err);
+            return Err(err);
+        }
+        self.load_translation_model(
+            &config.translation_model_path,
+            config.llama_server_path.as_deref(),
+        )
+    }
+
+    /// Stops the `llama-server` child process and releases translation model memory.
+    pub fn unload_translation_model(&self) {
+        match self.translation_engine.lock() {
+            Ok(mut engine) => engine.unload_model(),
+            Err(poisoned) => poisoned.into_inner().unload_model(),
+        }
+    }
+
+    /// Returns `true` when the translation engine is loaded and ready.
+    pub fn is_translation_model_loaded(&self) -> bool {
+        match self.translation_engine.lock() {
+            Ok(engine) => engine.is_ready(),
+            Err(_) => false,
+        }
+    }
+
+    /// Returns the canonical path of the loaded translation model, if any.
+    pub fn loaded_translation_model_path(&self) -> Option<std::path::PathBuf> {
+        let engine = self.translation_engine.lock().ok()?;
+        engine.loaded_model_path().map(Path::to_path_buf)
     }
 
     /// Lists available audio input devices via the configured [`AudioCapture`].
@@ -521,49 +593,72 @@ impl Orchestrator {
             active_app: session.active_app.clone(),
         });
 
-        let inference_res: JuResult<(String, Option<String>)> = {
+        let transcribe_res = {
             let engine = self
                 .whisper_engine
                 .lock()
                 .map_err(|_| JuError::InferenceError("whisper engine lock poisoned".to_string()))?;
-            let initial_prompt = behavior.initial_prompt.as_deref();
-            match behavior.language_output {
-                LanguageOutputMode::JapaneseOnly => engine
-                    .transcribe(&recorded.samples, initial_prompt)
-                    .map(|out| (out.text, None)),
-                LanguageOutputMode::EnglishTranslationOnly => engine
-                    .translate_to_english(&recorded.samples, initial_prompt)
-                    .map(|out| (String::new(), Some(out.text))),
-                LanguageOutputMode::BilingualJaEn => {
-                    let ja = engine.transcribe(&recorded.samples, initial_prompt)?;
-                    let en = engine.translate_to_english(&recorded.samples, initial_prompt)?;
-                    Ok((ja.text, Some(en.text)))
-                }
-            }
+            engine.transcribe(&recorded.samples, behavior.initial_prompt.as_deref())
         };
-
-        let (raw_text, translated_text) = match inference_res {
-            Ok(texts) => texts,
+        let raw_text = match transcribe_res {
+            Ok(out) => out.text,
             Err(err) => {
                 self.fail_with_error(&err);
                 return Err(err);
             }
         };
 
-        let pipeline_out = run_pipeline(
-            &PipelineInput {
-                active_app: session.active_app.clone(),
-                raw_text: raw_text.clone(),
-                translated_text: translated_text.clone(),
-            },
+        let source_text = prepare_japanese_text(
+            &raw_text,
             &config,
+            &behavior,
             &glossary,
+            matched_mode.as_deref(),
         );
-
-        if let Some(reason) = pipeline_out.skip_reason {
+        if source_text.is_empty() {
             self.set_state(AppState::Idle);
             return Ok(PipelineRunOutcome::Skipped(
-                OrchestratorSkipReason::Pipeline(reason),
+                OrchestratorSkipReason::Pipeline(SkipReason::EmptyAfterProcessing),
+            ));
+        }
+
+        let needs_translation = matches!(
+            behavior.language_output,
+            LanguageOutputMode::EnglishTranslationOnly | LanguageOutputMode::BilingualJaEn
+        );
+        let (translated_text, target_lang) = if needs_translation {
+            let target_lang = resolve_translation_target_lang(&config, &behavior);
+            let request = TranslationRequest {
+                source_text: source_text.clone(),
+                target_lang: target_lang.clone(),
+            };
+            let translate_res = match self.translation_engine.lock() {
+                Ok(engine) => engine.translate(&request),
+                Err(_) => Err(JuError::InferenceError(
+                    "translation engine lock poisoned".to_string(),
+                )),
+            };
+            match translate_res {
+                Ok(text) => (Some(text.trim().to_string()), Some(target_lang)),
+                Err(err) => {
+                    self.fail_with_error(&err);
+                    return Err(err);
+                }
+            }
+        } else {
+            (None, None)
+        };
+
+        let final_text = format_language_output(
+            &behavior.language_output,
+            &source_text,
+            translated_text.as_deref(),
+            &behavior.bilingual_template,
+        );
+        if final_text.trim().is_empty() {
+            self.set_state(AppState::Idle);
+            return Ok(PipelineRunOutcome::Skipped(
+                OrchestratorSkipReason::Pipeline(SkipReason::EmptyAfterProcessing),
             ));
         }
 
@@ -576,9 +671,11 @@ impl Orchestrator {
             &config,
             &behavior,
             &session.active_app,
-            pipeline_out.matched_mode.clone(),
-            pipeline_out.final_text.clone(),
+            matched_mode.clone(),
+            source_text,
+            final_text.clone(),
             translated_text.clone(),
+            target_lang,
             analysis.metadata.clone(),
             self.os_adapter.target_os(),
         );
@@ -616,10 +713,10 @@ impl Orchestrator {
             id: format!("rec-{}-{seq}", self.clock.now_ms()),
             timestamp: self.clock.now_iso(),
             active_app: session.active_app,
-            matched_mode: pipeline_out.matched_mode,
+            matched_mode,
             raw_text,
             translated_text,
-            final_text: pipeline_out.final_text,
+            final_text,
             audio: analysis.metadata,
         };
 

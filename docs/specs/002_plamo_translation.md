@@ -129,13 +129,13 @@
 
 ### Phase 5: Core・Infra 翻訳パイプライン基盤
 
-- [ ] `AppConfig`（`translation_model_path`, `llama_server_path`, `default_language_output`, `translation_target_lang`）と `ModeBehavior`（`translation_target_lang`）が `#[serde(default)]` 付きで定義され、新規フィールド欠損の既存 `config.json` が後方互換でデシリアライズできること
-- [ ] `validate_config` が `translation_model_path`・`llama_server_path` の NUL バイト / `..` を拒否し、グローバルおよび `ModeBehavior`（`Some(...)`）の `translation_target_lang` について不正形式（空文字・前後空白・長すぎ・不正文字）を拒否すること
-- [ ] `crates/ju-core/src/features/translation/` が `TranslationRequest`・`build_plamo_chat_request`（`"stream": false` 含む）・`extract_plamo_chat_response` を実装し、`crates/ju-core` の `clippy.toml` 境界検査（I/O・OS・NW 禁止）を通過すること
-- [ ] `resolve_mode_behavior` が辞書未一致時に `config.default_language_output` を継承し、英語翻訳前に `prepare_japanese_text` でフィラー除去・辞書置換が行われること
-- [ ] `LlamaServerTranslationEngine` が GGUF マジックバイト検証、明示パスのシンボリックリンク拒否と `PATH` 自動検出時の `canonicalize` + `is_file()` 検証、Windows `\\?\` パス正規化、`Command::args` によるループバック限定起動、起動ごとのワンタイム `LLAMA_API_KEY` 環境変数設定と `Authorization: Bearer` ヘッダ付与（エラー/ログへの非露出）、`stdout` null / `stderr` 有界ドレイン、`TranslationHttpClient` 抽象化による安全な非同期 HTTP 通信、`Drop` / `unload_model` / `Orchestrator::unload_translation_model` 時の子プロセス確実終了を備え、モック/差し替えポーリングにより実時間待機なしでライフサイクル・エラー経路が検証されていること
-- [ ] `Orchestrator` が全モードで `WhisperEngine::transcribe` を実行し、日本語後処理が空文字なら翻訳を呼ばずスキップし、翻訳必須モードで `TranslationEngine::translate` を呼び、翻訳未ロード/失敗時は `AppState::Error` に遷移してペースト・HTTP POST・履歴保存をすべて停止することがモック結合テストで確認されていること
-- [ ] `EndpointPayload` に `source_text`（後処理済み日本語）と `target_lang` が含まれ、`build_endpoint_payload` / `build_output_plan` の単体テストで `translated_text`・`audio` とともに正しく設定されることが確認されていること
+- [x] `AppConfig`（`translation_model_path`, `llama_server_path`, `default_language_output`, `translation_target_lang`）と `ModeBehavior`（`translation_target_lang`）が `#[serde(default)]` 付きで定義され、新規フィールド欠損の既存 `config.json` が後方互換でデシリアライズできること
+- [x] `validate_config` が `translation_model_path`・`llama_server_path` の NUL バイト / `..` を拒否し、グローバルおよび `ModeBehavior`（`Some(...)`）の `translation_target_lang` について不正形式（空文字・前後空白・長すぎ・不正文字）を拒否すること
+- [x] `crates/ju-core/src/features/translation/` が `TranslationRequest`・`build_plamo_chat_request`（`"stream": false` 含む）・`extract_plamo_chat_response` を実装し、`crates/ju-core` の `clippy.toml` 境界検査（I/O・OS・NW 禁止）を通過すること
+- [x] `resolve_mode_behavior` が辞書未一致時に `config.default_language_output` を継承し、英語翻訳前に `prepare_japanese_text` でフィラー除去・辞書置換が行われること
+- [x] `LlamaServerTranslationEngine` が GGUF マジックバイト検証、明示パスのシンボリックリンク拒否と `PATH` 自動検出時の `canonicalize` + `is_file()` 検証、Windows `\\?\` パス正規化、`Command::args` によるループバック限定起動、起動ごとのワンタイム `LLAMA_API_KEY` 環境変数設定と `Authorization: Bearer` ヘッダ付与（エラー/ログへの非露出）、`stdout` null / `stderr` 有界ドレイン、`TranslationHttpClient` 抽象化による安全な非同期 HTTP 通信、`Drop` / `unload_model` / `Orchestrator::unload_translation_model` 時の子プロセス確実終了を備え、モック/差し替えポーリングにより実時間待機なしでライフサイクル・エラー経路が検証されていること
+- [x] `Orchestrator` が全モードで `WhisperEngine::transcribe` を実行し、日本語後処理が空文字なら翻訳を呼ばずスキップし、翻訳必須モードで `TranslationEngine::translate` を呼び、翻訳未ロード/失敗時は `AppState::Error` に遷移してペースト・HTTP POST・履歴保存をすべて停止することがモック結合テストで確認されていること
+- [x] `EndpointPayload` に `source_text`（後処理済み日本語）と `target_lang` が含まれ、`build_endpoint_payload` / `build_output_plan` の単体テストで `translated_text`・`audio` とともに正しく設定されることが確認されていること
 
 ### Phase 6: Presentation・UI・トレイ・結合シナリオ
 

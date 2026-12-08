@@ -1,4 +1,4 @@
-use crate::features::config::model::{AppConfig, LanguageOutputMode};
+use crate::features::config::model::{AppConfig, LanguageOutputMode, ModeBehavior};
 use crate::features::config::service::resolve_mode_behavior;
 use crate::features::glossary::model::VoiceGlossary;
 use crate::features::glossary::service::{apply_glossary, resolve_mode};
@@ -175,6 +175,30 @@ pub fn format_language_output(
     }
 }
 
+/// Prepares Japanese transcription text for output and translation.
+///
+/// Applies, in order: filler removal (when `behavior.remove_fillers`), glossary
+/// alias replacement for `matched_mode`, trailing period stripping (when
+/// `behavior.strip_trailing_period`), and a final trim. Returns an empty string
+/// when nothing meaningful remains.
+pub fn prepare_japanese_text(
+    raw_text: &str,
+    config: &AppConfig,
+    behavior: &ModeBehavior,
+    glossary: &VoiceGlossary,
+    matched_mode: Option<&str>,
+) -> String {
+    let mut ja = raw_text.trim().to_string();
+    if behavior.remove_fillers {
+        ja = remove_fillers(&ja, &config.filler_words);
+    }
+    ja = apply_glossary(&ja, glossary, matched_mode);
+    if behavior.strip_trailing_period {
+        ja = strip_trailing_period(&ja);
+    }
+    ja.trim().to_string()
+}
+
 /// Runs the end-to-end Core post-processing pipeline on raw transcription output.
 pub fn run_pipeline(
     input: &PipelineInput,
@@ -193,15 +217,13 @@ pub fn run_pipeline(
         };
     }
 
-    let mut ja = input.raw_text.trim().to_string();
-    if behavior.remove_fillers {
-        ja = remove_fillers(&ja, &config.filler_words);
-    }
-    ja = apply_glossary(&ja, glossary, matched_mode.as_deref());
-    if behavior.strip_trailing_period {
-        ja = strip_trailing_period(&ja);
-    }
-    ja = ja.trim().to_string();
+    let ja = prepare_japanese_text(
+        &input.raw_text,
+        config,
+        &behavior,
+        glossary,
+        matched_mode.as_deref(),
+    );
 
     let cleaned_en = input
         .translated_text
@@ -409,6 +431,43 @@ terms:
         );
         assert_eq!(en_only.skip_reason, None);
         assert_eq!(en_only.final_text, "Hello world.");
+    }
+
+    #[test]
+    fn prepare_japanese_text_removes_fillers_replaces_glossary_and_strips_period() {
+        let glossary = parse_glossary_yaml(
+            r#"
+terms:
+  - term: Rust
+    aliases: ["ラスト"]
+"#,
+        )
+        .expect("glossary should parse");
+        let config = AppConfig::default();
+        let behavior = ModeBehavior {
+            strip_trailing_period: true,
+            ..ModeBehavior::default()
+        };
+
+        let prepared = prepare_japanese_text(
+            "えーと、ラストで書きます。",
+            &config,
+            &behavior,
+            &glossary,
+            None,
+        );
+        assert_eq!(prepared, "Rustで書きます");
+
+        let only_fillers =
+            prepare_japanese_text("えー、あのー。", &config, &behavior, &glossary, None);
+        assert_eq!(only_fillers, "");
+
+        let keep_fillers = ModeBehavior {
+            remove_fillers: false,
+            ..ModeBehavior::default()
+        };
+        let kept = prepare_japanese_text("えー ラスト", &config, &keep_fillers, &glossary, None);
+        assert_eq!(kept, "えー Rust");
     }
 
     #[test]

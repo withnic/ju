@@ -11,6 +11,8 @@ pub const SILENCE_RMS_MIN: f32 = 0.0;
 pub const SILENCE_RMS_MAX: f32 = 1.0;
 pub const CLIPBOARD_RESTORE_DELAY_MAX_MS: u64 = 5_000;
 pub const MAX_HISTORY_RECORDS: usize = 20;
+pub const TRANSLATION_TARGET_LANG_MIN_LEN: usize = 2;
+pub const TRANSLATION_TARGET_LANG_MAX_LEN: usize = 16;
 
 fn strip_windows_drive_prefix(segment: &str) -> &str {
     let bytes = segment.as_bytes();
@@ -94,6 +96,28 @@ pub fn validate_endpoint_url(raw_url: &str, allow_external: bool) -> JuResult<()
     Ok(())
 }
 
+/// Validates a translation target language code (e.g. `en`, `zh-Hans`).
+///
+/// The value must not be empty or padded with whitespace, must be
+/// `2..=16` characters long, and may only contain ASCII alphanumerics, `-`, and `_`.
+pub fn validate_translation_target_lang(lang: &str, field_name: &str) -> JuResult<()> {
+    let len = lang.len();
+    if !(TRANSLATION_TARGET_LANG_MIN_LEN..=TRANSLATION_TARGET_LANG_MAX_LEN).contains(&len) {
+        return Err(JuError::ValidationError(format!(
+            "{field_name} must be {TRANSLATION_TARGET_LANG_MIN_LEN}..={TRANSLATION_TARGET_LANG_MAX_LEN} characters long"
+        )));
+    }
+    if !lang
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+    {
+        return Err(JuError::ValidationError(format!(
+            "{field_name} may only contain ASCII letters, digits, '-' and '_'"
+        )));
+    }
+    Ok(())
+}
+
 /// Validates all fields of [`AppConfig`] according to domain bounds and security rules.
 pub fn validate_config(config: &AppConfig) -> JuResult<()> {
     if !(MIN_DURATION_MS_LOWER..=MIN_DURATION_MS_UPPER).contains(&config.min_duration_ms) {
@@ -124,6 +148,11 @@ pub fn validate_config(config: &AppConfig) -> JuResult<()> {
 
     validate_path_lexical(&config.model_path, "model_path")?;
     validate_path_lexical(&config.glossary_path, "glossary_path")?;
+    validate_path_lexical(&config.translation_model_path, "translation_model_path")?;
+    if let Some(server_path) = &config.llama_server_path {
+        validate_path_lexical(server_path, "llama_server_path")?;
+    }
+    validate_translation_target_lang(&config.translation_target_lang, "translation_target_lang")?;
 
     if let Some(default_url) = &config.default_endpoint_url {
         validate_endpoint_url(default_url, config.allow_external_endpoints)?;
@@ -145,6 +174,9 @@ pub fn validate_config(config: &AppConfig) -> JuResult<()> {
         if let Some(url) = &behavior.endpoint_url {
             validate_endpoint_url(url, config.allow_external_endpoints)?;
         }
+        if let Some(lang) = &behavior.translation_target_lang {
+            validate_translation_target_lang(lang, "mode_behaviors[].translation_target_lang")?;
+        }
     }
 
     Ok(())
@@ -152,8 +184,9 @@ pub fn validate_config(config: &AppConfig) -> JuResult<()> {
 
 /// Resolves the effective [`ModeBehavior`] for an optional matched mode name.
 ///
-/// Falls back to safe defaults inheriting `default_output_destination` and
-/// `default_endpoint_url` from [`AppConfig`] when no mode matches.
+/// Falls back to safe defaults inheriting `default_language_output`,
+/// `default_output_destination`, and `default_endpoint_url` from [`AppConfig`]
+/// when no mode matches.
 pub fn resolve_mode_behavior(config: &AppConfig, matched_mode: Option<&str>) -> ModeBehavior {
     if let Some(mode_name) = matched_mode {
         let target = mode_name.trim();
@@ -167,10 +200,21 @@ pub fn resolve_mode_behavior(config: &AppConfig, matched_mode: Option<&str>) -> 
     }
 
     ModeBehavior {
+        language_output: config.default_language_output.clone(),
         output_destination: config.default_output_destination.clone(),
         endpoint_url: config.default_endpoint_url.clone(),
         ..ModeBehavior::default()
     }
+}
+
+/// Resolves the effective translation target language for a resolved [`ModeBehavior`].
+///
+/// Returns the mode override when set, otherwise [`AppConfig::translation_target_lang`].
+pub fn resolve_translation_target_lang(config: &AppConfig, behavior: &ModeBehavior) -> String {
+    behavior
+        .translation_target_lang
+        .clone()
+        .unwrap_or_else(|| config.translation_target_lang.clone())
 }
 
 /// Parses a JSON string into [`AppConfig`] and validates it.
@@ -510,12 +554,173 @@ mod tests {
 
         let fallback = resolve_mode_behavior(&config, None);
         assert_eq!(fallback.language_output, LanguageOutputMode::JapaneseOnly);
+        assert_eq!(fallback.translation_target_lang, None);
         assert_eq!(fallback.output_destination, OutputDestination::Both);
         assert_eq!(
             fallback.endpoint_url.as_deref(),
             Some("http://127.0.0.1:9000/ingest")
         );
         assert!(!fallback.disabled);
+    }
+
+    #[test]
+    fn resolve_mode_behavior_inherits_default_language_output() {
+        let config = AppConfig {
+            default_language_output: LanguageOutputMode::BilingualJaEn,
+            mode_behaviors: vec![ModeBehavior {
+                mode_name: "日本語".to_string(),
+                language_output: LanguageOutputMode::JapaneseOnly,
+                ..ModeBehavior::default()
+            }],
+            ..AppConfig::default()
+        };
+
+        let fallback = resolve_mode_behavior(&config, Some("未登録"));
+        assert_eq!(fallback.language_output, LanguageOutputMode::BilingualJaEn);
+        let fallback_none = resolve_mode_behavior(&config, None);
+        assert_eq!(
+            fallback_none.language_output,
+            LanguageOutputMode::BilingualJaEn
+        );
+
+        let matched = resolve_mode_behavior(&config, Some("日本語"));
+        assert_eq!(matched.language_output, LanguageOutputMode::JapaneseOnly);
+    }
+
+    #[test]
+    fn resolve_translation_target_lang_prefers_mode_override() {
+        let config = AppConfig {
+            translation_target_lang: "en".to_string(),
+            mode_behaviors: vec![ModeBehavior {
+                mode_name: "韓国語".to_string(),
+                translation_target_lang: Some("ko".to_string()),
+                ..ModeBehavior::default()
+            }],
+            ..AppConfig::default()
+        };
+
+        let korean = resolve_mode_behavior(&config, Some("韓国語"));
+        assert_eq!(resolve_translation_target_lang(&config, &korean), "ko");
+
+        let fallback = resolve_mode_behavior(&config, None);
+        assert_eq!(resolve_translation_target_lang(&config, &fallback), "en");
+    }
+
+    #[test]
+    fn deserializing_legacy_json_fills_translation_defaults() {
+        let legacy_json = r#"{
+            "model_path": "models/custom.gguf",
+            "hotkey": "Ctrl+Alt+J",
+            "mode_behaviors": [
+                { "mode_name": "プログラミング", "language_output": "bilingual_ja_en" }
+            ]
+        }"#;
+
+        let parsed = parse_config_json(legacy_json).expect("legacy JSON should deserialize");
+        assert_eq!(parsed.translation_model_path, "");
+        assert_eq!(parsed.llama_server_path, None);
+        assert_eq!(
+            parsed.default_language_output,
+            LanguageOutputMode::JapaneseOnly
+        );
+        assert_eq!(parsed.translation_target_lang, "en");
+        assert_eq!(parsed.mode_behaviors.len(), 1);
+        assert_eq!(parsed.mode_behaviors[0].translation_target_lang, None);
+        assert_eq!(
+            parsed.mode_behaviors[0].language_output,
+            LanguageOutputMode::BilingualJaEn
+        );
+    }
+
+    #[test]
+    fn rejects_unsafe_translation_paths() {
+        for (model, server) in [
+            ("../plamo.gguf", None),
+            ("models\\..\\plamo.gguf", None),
+            ("C:..\\plamo.gguf", None),
+            ("plamo\0.gguf", None),
+            ("", Some("../bin/llama-server")),
+            ("", Some("bin\0llama-server")),
+        ] {
+            let config = AppConfig {
+                translation_model_path: model.to_string(),
+                llama_server_path: server.map(str::to_string),
+                ..AppConfig::default()
+            };
+            assert!(
+                matches!(validate_config(&config), Err(JuError::ValidationError(_))),
+                "expected model={model:?} server={server:?} to be rejected"
+            );
+        }
+
+        let ok = AppConfig {
+            translation_model_path: "C:\\Users\\me\\plamo.gguf".to_string(),
+            llama_server_path: Some("/opt/homebrew/bin/llama-server".to_string()),
+            ..AppConfig::default()
+        };
+        assert!(validate_config(&ok).is_ok());
+    }
+
+    #[test]
+    fn validates_translation_target_lang_format() {
+        for valid in ["en", "ko", "zh-Hans", "pt_BR", "abcdefghijklmnop"] {
+            assert!(
+                validate_translation_target_lang(valid, "t").is_ok(),
+                "expected {valid:?} to be accepted"
+            );
+        }
+        for invalid in [
+            "",
+            " ",
+            "e",
+            " en",
+            "en ",
+            "en\n",
+            "abcdefghijklmnopq",
+            "en<br>",
+            "日本",
+            "e n",
+            "en\0",
+        ] {
+            assert!(
+                matches!(
+                    validate_translation_target_lang(invalid, "t"),
+                    Err(JuError::ValidationError(_))
+                ),
+                "expected {invalid:?} to be rejected"
+            );
+        }
+
+        let global_invalid = AppConfig {
+            translation_target_lang: "  ".to_string(),
+            ..AppConfig::default()
+        };
+        assert!(validate_config(&global_invalid).is_err());
+
+        for mode_lang in ["", "   ", "ko\n", "<ko>"] {
+            let config = AppConfig {
+                mode_behaviors: vec![ModeBehavior {
+                    mode_name: "韓国語".to_string(),
+                    translation_target_lang: Some(mode_lang.to_string()),
+                    ..ModeBehavior::default()
+                }],
+                ..AppConfig::default()
+            };
+            assert!(
+                matches!(validate_config(&config), Err(JuError::ValidationError(_))),
+                "expected mode lang {mode_lang:?} to be rejected"
+            );
+        }
+
+        let mode_ok = AppConfig {
+            mode_behaviors: vec![ModeBehavior {
+                mode_name: "韓国語".to_string(),
+                translation_target_lang: Some("ko".to_string()),
+                ..ModeBehavior::default()
+            }],
+            ..AppConfig::default()
+        };
+        assert!(validate_config(&mode_ok).is_ok());
     }
 
     fn make_record(idx: usize) -> TranscriptionRecord {

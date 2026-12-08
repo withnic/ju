@@ -8,6 +8,7 @@ use ju::infra::http_client::MockEndpointClient;
 use ju::infra::orchestrator::{AppState, Orchestrator, OrchestratorSkipReason, PipelineRunOutcome};
 use ju::infra::os_adapter::{HotkeyKeyEvent, ManualDelayScheduler, MockOsAdapter};
 use ju::infra::storage::AppStorage;
+use ju::infra::translation_engine::MockTranslationEngine;
 use ju::infra::whisper_engine::{ComputeBackend, MockWhisperEngine};
 use ju::presentation::badge::badge_view_model_from_state;
 use ju::presentation::commands::{AppController, GlossaryReloader, HotkeyReloader};
@@ -135,6 +136,7 @@ struct TestHarness {
     hotkey_reloader: Arc<MockHotkeyReloader>,
     glossary_reloader: Arc<MockGlossaryReloader>,
     whisper_engine: Arc<Mutex<MockWhisperEngine>>,
+    translation_engine: Arc<Mutex<MockTranslationEngine>>,
 }
 
 struct HarnessOptions<'a> {
@@ -183,6 +185,9 @@ fn build_harness(temp_dir: &TempDir, options: HarnessOptions<'_>) -> TestHarness
         options.transcribe_text,
         options.translate_text,
     )));
+    let mut mock_translation = MockTranslationEngine::new(options.translate_text);
+    mock_translation.mark_loaded("plamo-mock.gguf");
+    let translation_engine = Arc::new(Mutex::new(mock_translation));
     let os_adapter = Arc::new(MockOsAdapter::new(options.target_os, options.active_app));
     let endpoint_client = Arc::new(MockEndpointClient::new());
     let delay_scheduler = Arc::new(ManualDelayScheduler::new());
@@ -195,6 +200,7 @@ fn build_harness(temp_dir: &TempDir, options: HarnessOptions<'_>) -> TestHarness
             VoiceGlossary::default(),
             audio_capture,
             whisper_engine.clone(),
+            translation_engine.clone(),
             os_adapter.clone(),
             endpoint_client.clone(),
             delay_scheduler.clone(),
@@ -239,6 +245,7 @@ app_modes:
         hotkey_reloader,
         glossary_reloader,
         whisper_engine,
+        translation_engine,
     }
 }
 
@@ -469,6 +476,15 @@ async fn scenario3_bilingual_template_and_async_http_post_with_audio_metadata() 
         calls[0].payload.translated_text.as_deref(),
         Some("Rust build succeeded")
     );
+    assert_eq!(calls[0].payload.source_text, "Rust ビルド成功");
+    assert_eq!(calls[0].payload.target_lang.as_deref(), Some("en"));
+    let translation_requests = harness
+        .translation_engine
+        .lock()
+        .expect("lock translation")
+        .recorded_requests();
+    assert_eq!(translation_requests.len(), 1);
+    assert_eq!(translation_requests[0].source_text, "Rust ビルド成功");
     assert_eq!(calls[0].payload.audio.duration_ms, 500);
     assert!(calls[0].payload.audio.normalized_volume > 0.0);
     assert!(!calls[0].payload.audio.estimated_emotion.is_empty());

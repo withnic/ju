@@ -40,6 +40,9 @@ pub enum OutputDestination {
     Both,
 }
 
+/// Default translation target language.
+pub const DEFAULT_TRANSLATION_TARGET_LANG: &str = "en";
+
 /// Per-mode behavior overrides associated with an app mode in `voice-glossary.yaml`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
@@ -47,6 +50,9 @@ pub struct ModeBehavior {
     pub mode_name: String,
     pub initial_prompt: Option<String>,
     pub language_output: LanguageOutputMode,
+    /// Per-mode translation target language override (`None` inherits
+    /// [`AppConfig::translation_target_lang`]).
+    pub translation_target_lang: Option<String>,
     pub bilingual_template: String,
     pub remove_fillers: bool,
     pub strip_trailing_period: bool,
@@ -62,6 +68,7 @@ impl Default for ModeBehavior {
             mode_name: String::new(),
             initial_prompt: None,
             language_output: LanguageOutputMode::JapaneseOnly,
+            translation_target_lang: None,
             bilingual_template: "{ja}\n{en}".to_string(),
             remove_fillers: true,
             strip_trailing_period: false,
@@ -78,6 +85,10 @@ impl Default for ModeBehavior {
 #[serde(default)]
 pub struct AppConfig {
     pub model_path: String,
+    /// Path to the PLaMo 3 Translate GGUF model (empty = not configured).
+    pub translation_model_path: String,
+    /// Optional explicit `llama-server` executable path (`None` = auto-detect).
+    pub llama_server_path: Option<String>,
     pub glossary_path: String,
     pub input_device_name: Option<String>,
     pub hotkey: String,
@@ -86,6 +97,10 @@ pub struct AppConfig {
     pub min_duration_ms: u64,
     pub silence_rms_threshold: f32,
     pub filler_words: Vec<String>,
+    /// Global default language output used when no app mode matches.
+    pub default_language_output: LanguageOutputMode,
+    /// Global translation target language (e.g. `"en"`).
+    pub translation_target_lang: String,
     pub default_output_destination: OutputDestination,
     pub default_endpoint_url: Option<String>,
     pub allow_external_endpoints: bool,
@@ -99,6 +114,8 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             model_path: String::new(),
+            translation_model_path: String::new(),
+            llama_server_path: None,
             glossary_path: String::new(),
             input_device_name: None,
             hotkey: "Alt+Space".to_string(),
@@ -116,6 +133,8 @@ impl Default for AppConfig {
                 "えーと".to_string(),
                 "あのー".to_string(),
             ],
+            default_language_output: LanguageOutputMode::JapaneseOnly,
+            translation_target_lang: DEFAULT_TRANSLATION_TARGET_LANG.to_string(),
             default_output_destination: OutputDestination::ActiveWindowPaste,
             default_endpoint_url: None,
             allow_external_endpoints: false,
