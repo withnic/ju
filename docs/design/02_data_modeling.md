@@ -176,8 +176,8 @@ pub struct TranscriptionRecord {
 ## 3. バリデーション・セキュリティ制約
 
 * **許可される入力形式**:
-  * `model_path` / `glossary_path` / `translation_model_path` / `llama_server_path`: `ju-core` では NUL バイトおよび `..` コンポーネントを含まないことを字句検証し、Infra 層では実在パスに対して `canonicalize`・`symlink_metadata`・`is_file()` 検証を行う（`translation_model_path` は GGUF マジックバイト `b"GGUF"` も確認）。
-  * `translation_target_lang`: 空白トリム後に非空、長さ `2..=16`、ASCII 英数字・`-`・`_` のみ許可する（`ModeBehavior.translation_target_lang` 指定時も同様）。
+  * `model_path` / `glossary_path` / `translation_model_path` / `llama_server_path`: `ju-core` では NUL バイトおよび `..` コンポーネントを含まないことを字句検証し、Infra 層では実在パスに対して `canonicalize`・`symlink_metadata`・`is_file()` 検証を行う（`translation_model_path` は GGUF マジックバイト `b"GGUF"` も確認。`llama_server_path` はユーザー明示指定時は `validate_existing_file_path` でシンボリックリンクを拒否し、未指定時の `PATH` 自動検出では Homebrew 等の配置を許容して `canonicalize`・`is_file()` で検証する）。
+  * `translation_target_lang`: グローバルおよび `ModeBehavior.translation_target_lang`（`Some(...)` 指定時）ともに前後空白や空文字を含まない長さ `2..=16`、ASCII 英数字・`-`・`_` のみ許可する（`Some("")` や空白のみは拒否）。
   * `endpoint_url` / `default_endpoint_url`: `url` クレートでパースし、`http` または `https` スキームのみ許可、userinfo（`user:pass@`）を拒否する。既定（`allow_external_endpoints == false`）ではホストが `localhost` または `IpAddr::is_loopback()`（`127.0.0.1`, `[::1]` 等）のみ許可する。外部ホストへの送信は `allow_external_endpoints == true` の明示設定時のみ許可する。`default_endpoint_url` と各 `ModeBehavior.endpoint_url` の双方を検証し、HTTP クライアント側ではリダイレクト無効（`Policy::none()`）とする。
   * 数値パラメータ: `min_duration_ms` は `50..=10_000`、`silence_rms_threshold` は `0.0..=1.0`（有限数 `is_finite()`）、`clipboard_restore_delay_ms` は `0..=5_000`。
   * `mode_behaviors`: 各要素の `mode_name` は空白トリム後に非空であり、`mode_behaviors` 内で重複しないこと。

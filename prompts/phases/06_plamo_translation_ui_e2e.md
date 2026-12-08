@@ -17,23 +17,27 @@
 ## 3. 今回の実装タスク
 
 1. **Presentation コマンド & 状態・診断更新（`src-tauri/src/presentation/commands.rs`, `src-tauri/src/lib.rs`）**:
-   * `AppController` および Tauri invoke コマンドに以下を追加する：
-     * `reload_translation_model`: `AppConfig.translation_model_path` と `llama_server_path` を用いて `Orchestrator::load_translation_model` / `reload_translation_model` を実行し、結果を返す。未設定時は分かりやすい `ValidationError` とエラー記録を行う。
-     * `set_default_language_output`: `LanguageOutputMode` を受け取り、`AppConfig.default_language_output` を更新・保存して状態イベントを通知する。
-   * `AppStatus` に `translation_model_loaded: bool` を追加する。
-   * `get_diagnostics` に翻訳モデルの読み込み状態を含め、翻訳モデルパスや `llama_server_path` 内のホームディレクトリは `mask_sensitive_text` でマスクし、文字起こし原文・翻訳文を含めない。
-   * Tauri アプリ起動時（`lib.rs`）に `LlamaServerTranslationEngine` を `Orchestrator` へ注入し、設定済みであれば非ブロッキングに翻訳モデルの初期ロードを試行する（Whisper 初期ロードと同様の扱い）。また、ファイルダイアログフィルタ（`.gguf` 選択用など）を必要に応じて対応させる。
+   * `AppController` および Tauri invoke コマンド（`lib.rs` の `generate_handler!` にも登録）に以下を追加・更新する：
+     * `reload_translation_model`: `AppConfig.translation_model_path` と `llama_server_path` を用いて `Orchestrator::load_translation_model` / `reload_translation_model` を実行し、結果を返す（戻り値パスも `mask_sensitive_text` でマスク）。Tauri コマンド側は `spawn_blocking` 等で非同期実行して UI スレッドをブロックせず、未設定時は分かりやすい `ValidationError` とエラー記録を行う。
+     * `unload_translation_model`: `Orchestrator::unload_translation_model` を実行して稼働中の `llama-server` 子プロセスを即座に終了し、状態イベントを通知する。
+     * `set_default_language_output`: `LanguageOutputMode` を受け取り、`AppConfig.default_language_output` を更新・保存して状態イベントおよびトレイチェック状態を同期する。
+     * `save_config`: `translation_model_path` が非空から空文字へ変更された場合は `unload_translation_model()` を呼び出し、変更後の `default_language_output` をトレイチェック状態・状態イベントへ同期する。
+     * `pick_translation_model_file`（`.gguf` フィルタ）および必要に応じて `pick_llama_server_file` を追加する。
+   * `AppStatus` に `translation_model_loaded: bool` と `default_language_output: LanguageOutputMode` を追加する（トレイ切替時に UI の既定言語ドロップダウンを即時同期するため）。
+   * `get_diagnostics` に `translation_model_loaded`、マスク済み `translation_model_path`・`llama_server_path`（`mask_sensitive_text` 適用）、`default_language_output`、`translation_target_lang` を含め、文字起こし原文・翻訳文を含めない。
+   * Tauri アプリ起動時（`lib.rs`）の翻訳モデル初期ロードはバックグラウンドスレッドで非ブロッキング実行し、完了時に状態イベントを通知する。また `builder.build(...)?.run(|app_handle, event| ...)` で `RunEvent::Exit` 時に `unload_translation_model()` を明示呼び出しして `llama-server` 子プロセスを確実に終了する。
 
 2. **タスクトレイメニュー拡張（`src-tauri/src/presentation/tray.rs`）**:
-   * トレイメニューに出力言語のワンクリック切替項目（`CheckMenuItem` または `MenuItem`：「出力: 日本語のみ」「出力: 英語のみ」「出力: 日英同時」）および「翻訳モデル再読込」を追加する。
-   * 言語出力項目クリック時に `AppController::set_default_language_output` を呼び出して即座に設定保存し、トレイのチェック表示および設定画面の状態イベントを同期する。
+   * トレイメニューに出力言語のワンクリック切替項目（`CheckMenuItem`：「出力: 日本語のみ」「出力: 英語のみ」「出力: 日英同時」）および「翻訳モデル再読込」を追加し、`CheckMenuItem` ハンドルを管理状態に保持する。
+   * 言語出力項目クリック時に `AppController::set_default_language_output` を呼び出して即座に設定保存し、`set_default_language_output` と `save_config` の双方からトレイのチェック表示および設定画面の状態イベントを双方向同期する。
+   * `MENU_QUIT` ハンドラでは `app.exit(0)` の前に `unload_translation_model()` を明示呼び出しする。
 
 3. **設定画面 UI 拡張（`ui/index.html`, `ui/app.js`, `ui/styles.css`）**:
    * **一般・モデル・辞書タブ**:
-     * 「翻訳モデル (PLaMo 3 Translate GGUF)」カードを追加し、翻訳 GGUF パス入力、参照ボタン、翻訳モデル再読込ボタン、読み込み状態表示、および任意設定の `llama-server` 実行ファイルパス入力欄を実装する。
+     * 「翻訳モデル (PLaMo 3 Translate GGUF)」カードを追加し、翻訳 GGUF パス入力、参照ボタン、翻訳モデル再読込ボタン、「停止（アンロード）」ボタン、読み込み状態表示、および任意設定の `llama-server` 実行ファイルパス入力欄を実装する。また同カード内に「翻訳モデルを読み込むと、裏側で PC 内部専用（`127.0.0.1`・空きポート自動選択）の `llama-server` が自動起動します。不要なときは『停止』ボタンで即座に終了でき、`ju` 終了時にも自動停止します。」という注意書きを表示する。
    * **録音・後処理・出力タブ**:
      * 「全体の既定出力言語」（`japanese_only`: 日本語のみ / `english_translation_only`: 英語のみ / `bilingual_ja_en`: 日英同時）および「翻訳ターゲット言語」（既定 `en`）の入力欄を追加する。
-   * モード別ルール一覧にも必要に応じてモード単位の `translation_target_lang`（任意上書き）を編集・保持できるようにする（既存モード設定を破壊しないこと）。
+   * モード別ルール一覧にも必要に応じてモード単位の `translation_target_lang`（任意上書き）を編集・保持できるようにし、空欄時は `null`（`None`）を送信して `Some("")` によるバリデーションエラーを防ぐこと（既存モード設定を破壊しないこと）。
    * XSS 防止のため、すべての動的テキスト描画に `textContent` のみを使用し、`innerHTML` への生文字列展開を禁止する。
 
 4. **結合シナリオテスト & 仕様チェックリスト更新（`src-tauri/tests/`, `docs/specs/002_plamo_translation.md`）**:
@@ -43,7 +47,7 @@
      3. `BilingualJaEn`: 日本語後処理文と PLaMo 翻訳文がテンプレート展開され、`EndpointPayload` に `source_text`・`translated_text`・`target_lang`・`text`・`audio` がすべて含まれて送信されること
      4. フィラー除去後に空文字となった場合：`TranslationEngine` が呼ばれず安全にスキップされること
      5. 翻訳モデル未ロード／推論失敗時：`AppState::Error` へ遷移し、ペースト・HTTP POST・履歴保存が行われない（日本語が誤出力されない）こと
-     6. `set_default_language_output` による切替永続化、および不正な `translation_target_lang`・`..` パストラバーサル指定時の保存拒否と既存設定保護、診断ログのパス・本文マスク確認
+     6. `set_default_language_output` による切替永続化、`unload_translation_model` および `translation_model_path` 空保存時の自動アンロードで `translation_model_loaded == false` へ戻ること、および不正な `translation_target_lang`・`..` パストラバーサル指定時の保存拒否と既存設定保護、診断ログのパス・本文マスク確認
    * テストがすべて通ったら、`docs/specs/002_plamo_translation.md`（および `docs/design/01_project_overview.md` の該当チェック項目）の自動確認可能なチェック項目を更新する（実機手動確認項目は未チェックのまま残す）。
 
 ## 4. テスト要件（実時間を待たないこと）

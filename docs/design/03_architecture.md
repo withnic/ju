@@ -103,8 +103,8 @@ ju/
 
 * **ファイル操作境界**:
   * 設定・履歴ファイルはアプリデータディレクトリ配下に限定し、`config.json` / `history.json` の未作成時を含め親ディレクトリを `canonicalize` して境界外への書き込み・シンボリックリンク脱出を拒否する。保存対象ファイルが既存の場合は `symlink_metadata` でシンボリックリンク自体への上書きも拒否する。
-  * ユーザーが指定するモデルファイル（Whisper モデル / PLaMo 翻訳 GGUF）、`llama-server` バイナリ、および辞書ファイル（`voice-glossary.yaml`）は、NUL バイト・`..` セグメントの拒否および `canonicalize`・`symlink_metadata`・`is_file()` 検証を行った上で読み取り専用として扱う（翻訳モデルは先頭 4 バイト `b"GGUF"` も検証）。
-  * `LlamaServerTranslationEngine` は `std::process::Command::args` で引数を直接渡して起動し（シェル非経由）、待受ホストを `--host 127.0.0.1` に固定する。また `unload_model` / `reload_model` / `Drop` 時に子プロセスを確実に `kill()` + `wait()` して孤児プロセスを残さない。
+  * ユーザーが指定するモデルファイル（Whisper モデル / PLaMo 翻訳 GGUF）、`llama-server` バイナリ、および辞書ファイル（`voice-glossary.yaml`）は、NUL バイト・`..` セグメントの拒否および `canonicalize`・`symlink_metadata`・`is_file()` 検証を行った上で読み取り専用として扱う（翻訳モデルは先頭 4 バイト `b"GGUF"` も検証）。ただし `llama_server_path` 未指定時の実行ファイル同階層 / `PATH` 自動検出では macOS Homebrew 等のシンボリックリンク配置を許容しつつ `canonicalize`・`is_file()` を検証する。
+  * `LlamaServerTranslationEngine` は Windows の `\\?\` / `\\?\UNC\` 接頭辞を正規化した上で `std::process::Command::args` で引数を直接渡して起動し（シェル非経由）、待受ホストを `--host 127.0.0.1` に固定する。さらに起動ごとに生成したワンタイム API キーを環境変数 `LLAMA_API_KEY`（CLI 引数非露出）で渡し、`Authorization: Bearer` 認証で同一 PC 内の他アプリからの無断アクセスも遮断する。`stdout` は `Stdio::null()` とし、`stderr` は軽量スレッドで有界バッファへ継続ドレインしてパイプ詰まりを防止する。また `Drop` / `unload_model` に加え、Tauri 常駐スレッドの `Arc<Orchestrator>` 保持による `Drop` 未発火を防ぐためトレイ「終了」および `RunEvent::Exit` で `unload_translation_model()` を明示呼び出しして子プロセスを確実に終了させる。
 * **ネットワーク・UI セキュリティ境界**:
   * 外部クラウド音声認識 API への送信機能は持たない。
   * HTTP エンドポイント出力先は `url` クレートで検証し、userinfo なし・`http`/`https` のみ、かつ既定ではループバック（`localhost` / `IpAddr::is_loopback()`：`127.0.0.1` / `[::1]` 等）のみ許可する。外部ホストへの送信は `allow_external_endpoints == true` の明示設定時のみ許可する。HTTP クライアントは `reqwest::redirect::Policy::none()` でリダイレクトを無効化し SSRF 迂回を防止する。
