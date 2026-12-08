@@ -33,6 +33,7 @@ crates/ju-core/                  # 【2層目 Core】純粋ロジック専用ク
         ├── pipeline/            # フィラー語除外、末尾句点/トリム、日英同時出力テンプレート整形
         ├── translation/         # TranslationRequest、PLaMo 3 Translate Chat API リクエスト/レスポンス純粋処理
         ├── audio/               # AudioMetadata 算出（RMS/dB・正規化音量・感情ラベル推定・無音判定）
+        ├── training/            # 学習データ: StockedUtterance、長さ・文言・id の検証、f32→16bit・WAV バイト列、split 割り当て、metadata.csv / manifest の組み立て
         └── routing/             # WSL ターミナル判定・ペーストショートカット解決・EndpointPayload 生成
 
 src-tauri/src/                   # 【本体クレート】
@@ -46,6 +47,7 @@ src-tauri/src/                   # 【本体クレート】
 └── infra/                       # 【3層目 Infra】OS・I/O・外部接続・オーケストレーション
     ├── mod.rs
     ├── storage.rs               # canonicalize パス境界検証、config.json / history.json アトミック保存
+    ├── training_store.rs        # history_audio/ の WAV 保存と掃除、training_stock/ の保存・削除、seimon dataset 形式の書き出し
     ├── glossary_watcher.rs      # notify による voice-glossary.yaml 監視ホットリロード
     ├── audio_capture.rs         # cpal + rubato 16kHz モノラル録音アダプタ（トレイト抽象化）
     ├── whisper_engine.rs        # whisper-rs 常駐推論ワーカー（CUDA/Metal/CPU、トレイト抽象化）
@@ -55,7 +57,7 @@ src-tauri/src/                   # 【本体クレート】
     └── orchestrator.rs          # 録音 → 推論 → Core 後処理 → 翻訳 → 出力 → 履歴保存の調停（Clock/Timer DI 対応）
 
 ui/                              # 【1層目 Presentation UI】Vanilla HTML/CSS/JS（ビルド不要）
-├── index.html                   # 設定画面（マイク/GGUF/ホットキー/モード別設定/履歴20件/診断ログ）
+├── index.html                   # 設定画面（マイク/GGUF/ホットキー/モード別設定/履歴20件（ストック）/学習データ/診断ログ）
 ├── badge.html                   # 非フォーカス状態バッジ画面
 ├── app.js
 └── styles.css
@@ -105,6 +107,7 @@ ju/
   * 設定・履歴ファイルはアプリデータディレクトリ配下に限定し、`config.json` / `history.json` の未作成時を含め親ディレクトリを `canonicalize` して境界外への書き込み・シンボリックリンク脱出を拒否する。保存対象ファイルが既存の場合は `symlink_metadata` でシンボリックリンク自体への上書きも拒否する。
   * ユーザーが指定するモデルファイル（Whisper モデル / PLaMo 翻訳 GGUF）、`llama-server` バイナリ、および辞書ファイル（`voice-glossary.yaml`）は、NUL バイト・`..` セグメントの拒否および `canonicalize`・`symlink_metadata`・`is_file()` 検証を行った上で読み取り専用として扱う（翻訳モデルは先頭 4 バイト `b"GGUF"` も検証）。ただし `llama_server_path` 未指定時の実行ファイル同階層 / `PATH` 自動検出では macOS Homebrew 等のシンボリックリンク配置を許容しつつ `canonicalize`・`is_file()` を検証する。
   * `LlamaServerTranslationEngine` は Windows の `\\?\` / `\\?\UNC\` 接頭辞を正規化した上で `std::process::Command::args` で引数を直接渡して起動し（シェル非経由）、待受ホストを `--host 127.0.0.1` に固定する。さらに起動ごとに生成したワンタイム API キーを環境変数 `LLAMA_API_KEY`（CLI 引数非露出）で渡し、`Authorization: Bearer` 認証で同一 PC 内の他アプリからの無断アクセスも遮断する。`stdout` は `Stdio::null()` とし、`stderr` は軽量スレッドで有界バッファへ継続ドレインしてパイプ詰まりを防止する。また `Drop` / `unload_model` に加え、Tauri 常駐スレッドの `Arc<Orchestrator>` 保持による `Drop` 未発火を防ぐためトレイ「終了」および `RunEvent::Exit` で `unload_translation_model()` を明示呼び出しして子プロセスを確実に終了させる。
+  * 学習データ（録音した音声と文言）は本人の声を含む個人情報として扱う。保存先はアプリデータディレクトリの `history_audio/`・`training_stock/` と、ユーザーがダイアログで選んだ書き出し先だけにする。書き出し先は存在するディレクトリでシンボリックリンクでないことを確かめ、その中に `create_dir` で新しいフォルダを作って書く（既存のものは上書きしない）。ファイル名に使う `id` は `^[A-Za-z0-9_-]{1,64}$` に合うものだけ受け付ける。診断情報にはストックの件数と合計時間だけを含め、文言・音声・パスは含めない。
 * **ネットワーク・UI セキュリティ境界**:
   * 外部クラウド音声認識 API への送信機能は持たない。
   * HTTP エンドポイント出力先は `url` クレートで検証し、userinfo なし・`http`/`https` のみ、かつ既定ではループバック（`localhost` / `IpAddr::is_loopback()`：`127.0.0.1` / `[::1]` 等）のみ許可する。外部ホストへの送信は `allow_external_endpoints == true` の明示設定時のみ許可する。HTTP クライアントは `reqwest::redirect::Policy::none()` でリダイレクトを無効化し SSRF 迂回を防止する。
@@ -145,3 +148,4 @@ ju/
 * `2026-12-08`: **リリースの自動化（`release.ps1` + タグ駆動の Release ワークフロー）** — バージョンの正本は `Cargo.toml` の `[workspace.package].version` と `src-tauri/tauri.conf.json` の `version` の 2 か所とし、`release.ps1` で両方を揃えて上げる。タグ `v*.*.*` の push で `.github/workflows/release.yml` が下書きの GitHub Release を作る。Windows 版は `scripts/build-windows.ps1` を `real-whisper` で使い回してインストーラーと単体 exe を作り、macOS 版は `metal` で `.dmg` を作る。ワークフローは、タグとアプリのバージョンが食い違うと失敗する。CUDA 版はホストランナーに CUDA Toolkit がないため CI では作らない。コード署名はまだしていない。手で起動してタグを空にすると試し実行になり、リリースを作らずに Actions の Artifacts へ成果物を置く。ツールはすべて固定する。Actions はコミット SHA、Rust はツールチェーンのバージョン、Tauri CLI は crates.io の正確なバージョンを `--locked` で入れる。CLI のバイナリはキャッシュから戻さず、毎回検証済みのソースからビルドする（`cache-bin: false`）。ワークフローは PR では動かさず、`GITHUB_TOKEN` の書き込み権限は書き込むジョブにだけ与える。
 * `2026-12-08`: **PR の CI（`.github/workflows/ci.yml`）** — PR と main への push で、Windows だけで `cargo clippy --all-targets -- -D warnings` と `cargo test` を既定の feature（Whisper のネイティブビルドなし）で回す。macOS の hosted ランナーは混んでいて始まらないことがあるため、Windows と macOS の両方をビルドするのはリリースのワークフロー（と、その試し実行）だけにする。macOS 向けのコードのコンパイルとテストは、PR では確かめない。トリガーは `pull_request`（`pull_request_target` は使わない）で、トークンは読み取りだけ。Rust はリリースと同じバージョンに固定する。キャッシュを保存するのは main の実行だけで、PR は読むだけにする（PR からキャッシュをすり替えられないように）。
 * `2026-12-09`: **macOS の対応 OS の下限を 11.0 に** — whisper.cpp は `std::filesystem`（macOS 10.15 以降）を使うため、Tauri の既定（10.13）のままでは Metal 版のビルドが失敗した。Apple Silicon は macOS 11 以降しかないので、`bundle.macOS.minimumSystemVersion` とリリースのワークフローの `MACOSX_DEPLOYMENT_TARGET` を 11.0 にそろえた。
+* `2026-12-09`: **学習データのストックと書き出し（spec 004）** — 履歴に出ている発話の音声だけを `history_audio/` に一時保存し（履歴から押し出されたら削除）、ストックしたものは `training_stock/` へコピーして別に持つ。こうすると、履歴の掃除がストックを消さず、ストックしない発話の音声は長く残らない。文言の初期値は翻訳前の日本語にしたいが、履歴の `final_text` は翻訳後の出力になりうるので、`TranscriptionRecord.source_text` を足した。書き出しは seimon の dataset 形式（`metadata.csv` の `file_name,transcription,split`）に合わせ、seimon 側の取り込みで重複を見分けられるように、`id` 入りの `ju_manifest.jsonl` を一緒に出す。`split` は `id` の FNV-1a ハッシュで決め、書き出しのたびに train / validation が入れ替わらないようにした（`DefaultHasher` は Rust の版で結果が変わりうるので使わない）。WAV の組み立ては Core の純粋関数、ファイルの読み書きは Infra に置く。

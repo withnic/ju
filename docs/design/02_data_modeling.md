@@ -12,6 +12,7 @@
 | **翻訳エンジン（PLaMo 3 Translate）** | `pfnet/plamo-3-translate-0.8b` GGUF を `ju` が裏で自動起動・管理するローカル `llama-server`（`127.0.0.1` 限定）で実行するテキスト翻訳エンジン。フィラー除去・辞書置換後の日本語テキストを入力とし、`target_lang`（既定 `"en"`、将来の多言語拡張対応）へ翻訳する。翻訳必須モードで未ロードまたは推論失敗時は `Error` 状態へ遷移し、出力（日本語誤爆）と履歴保存を停止する。 |
 | **フィラー語除外** | `AppConfig.filler_words` に含まれる語（「あ」「あー」「え」「えー」「う」「うーん」「えーと」「あのー」等）について、単独発話、文頭、および句読点・空白で区切られた文中のフィラー語を除外する。 |
 | **Toranomaki 辞書置換（`VoiceGlossary`）** | `voice-glossary.yaml` の `terms` に基づき、文字列中の `aliases` を `term` へ置換する。**適用条件**: (1) `alias` が `alias_modes` に記載されている場合、値が `"global"` なら全モードで適用し、`Modes(vec)` なら解決済み `matched_mode` が含まれる場合のみ適用する（`[]` は不適用）。(2) `alias` が `alias_modes` に未記載の場合、`context_only == false` なら全モードで適用し、`context_only == true` なら機械置換を行わない（ヒント用途のみ）。置換は「単一パス最長一致（長い alias を優先し、置換済み区間を再走査しない）」で行い、部分一致による二重置換を防ぐ。 |
+| **学習データのストック（`StockedUtterance`）** | 履歴から選んで保存した、学習用の発話（音声と正解の文言）。学習に使えるのは長さ `200..=30000` ms（seimon の 0.2〜30 秒）の発話だけ。文言は CR・LF・タブを空白にしてトリムし、1〜500 文字・制御文字なし。`id` は元の履歴の `id` で、`^[A-Za-z0-9_-]{1,64}$` に合うものだけ（ファイル名に使うため）。書き出し時の `split`（`train` / `validation`）は `id` の FNV-1a 64bit ハッシュと `eval_ratio` で決め、何度書き出しても同じになる。 |
 | **音響メタデータ（`AudioMetadata`）** | 録音波形（16kHz / モノラル / f32 PCM）から算出する発話メタデータ。`duration_ms`、平均/基準 `rms_db`、`normalized_volume`（`0.0〜1.0`）、推定感情ラベル `estimated_emotion`（`"neutral" \| "joy" \| "anger" \| "sadness" \| "excitement"`）を保持する。 |
 | **WSL ターミナル判定** | `active_app`（大小文字非依存比較または正規化後比較）が `wsl_terminal_processes`（既定: `WindowsTerminal.exe`, `mintty.exe`, `wezterm-gui.exe`, `Alacritty.exe`, `conhost.exe`）に含まれる場合、Windows では `Ctrl+Shift+V` を選択する。WSLg GUI（`msrdc.exe`）および一般 Windows アプリは `Ctrl+V`、macOS は `Cmd+V` を選択する。モードの `paste_shortcut_override` が指定されている場合はそれを最優先する。 |
 | **日英同時出力フォーマット** | `LanguageOutputMode::BilingualJaEn` 選択時、`bilingual_template`（例: `"{ja}\n{en}"`）の `{ja}` と `{en}` プレースホルダを日本語文字起こし結果と英語翻訳結果で置換する。 |
@@ -133,6 +134,14 @@ pub struct AppConfig {
     pub clipboard_restore_delay_ms: u64,
     pub wsl_terminal_processes: Vec<String>,
     pub mode_behaviors: Vec<ModeBehavior>,
+    pub training: TrainingConfig, // #[serde(default)]
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
+#[serde(default)]
+pub struct TrainingConfig {
+    pub auto_stock: bool, // 既定 false（true なら学習に使える長さの発話を source_text のまま自動でストック）
+    pub eval_ratio: f32,  // 既定 0.1（0.0 < eval_ratio < 0.5、有限数）
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
@@ -173,7 +182,20 @@ pub struct TranscriptionRecord {
     pub raw_text: String,
     pub translated_text: Option<String>,
     pub final_text: String,
+    #[serde(default)]
+    pub source_text: Option<String>, // 翻訳前の後処理済み日本語（ストックの文言の初期値）。既存の履歴では None
     pub audio: AudioMetadata,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
+pub struct StockedUtterance {
+    pub id: String,            // 元の履歴の id（ファイル名 <id>.wav にも使う）
+    pub recorded_at: String,   // 元の履歴の timestamp
+    pub stocked_at: String,    // RFC 3339（UTC）
+    pub transcription: String, // 正解の文言（正規化済み）
+    pub raw_text: String,      // Whisper の出力（比較用）
+    pub duration_ms: u64,
+    pub exported_at: Option<String>, // 最後に書き出した日時。未書き出しは None
 }
 ```
 
@@ -183,8 +205,11 @@ pub struct TranscriptionRecord {
 
 1. **`config.json`**: `AppConfig` をシリアライズして保存（バージョンフィールドやスキーマ拡張用フィールドを追加する場合は `#[serde(default)]` で後方互換を維持）。
 2. **`history.json`**: `Vec<TranscriptionRecord>` を新しい順で最大 **20 件** 保持（21 件目以降は末尾を切り詰め）。
-3. **`voice-glossary.yaml`**: 外部指定された Toranomaki 辞書 YAML を読み取り専用でパースし、`notify` で変更監視してホットリロードする。
-4. **アトミック保存手順**: `config.json` および `history.json` の書き込み前に、親ディレクトリを `canonicalize` して境界外でないことを確認し、保存対象パスが既存なら `symlink_metadata` でシンボリックリンクでないことを検証する。その上で同一ディレクトリ内に衝突しない一時ファイル（例: `.config.json.tmp.<pid>.<counter>`）を作成して書き込み、`file.sync_all()` 実行後に `std::fs::rename` で置換する。
+3. **`history_audio/<id>.wav`**: 履歴に出ている発話の録音（16kHz / モノラル / 16bit PCM の WAV）。履歴の更新ごとに、履歴の `id` にないファイルを削除する。
+4. **`training_stock/stock.json`** と **`training_stock/audio/<id>.wav`**: ストックした発話（`Vec<StockedUtterance>`、新しい順）とその音声。ストック時に `history_audio/` からコピーし、ストックの削除まで残す。
+5. **書き出し（ユーザーが選んだ親フォルダの中）**: 新規の `ju-dataset-<YYYYMMDD>-<HHMMSS>Z/`（UTC）に `metadata.csv`（ヘッダー `file_name,transcription,split`、RFC 4180 のクオート）、`audio/<id>.wav`、`ju_manifest.jsonl`（`id`・`file_name`・`transcription`・`split`・`recorded_at`・`duration_ms`・`raw_text`・`source: "ju"`・`ju_version`）を書く。既存のフォルダ・ファイルは上書きしない。
+6. **`voice-glossary.yaml`**: 外部指定された Toranomaki 辞書 YAML を読み取り専用でパースし、`notify` で変更監視してホットリロードする。
+7. **アトミック保存手順**: `config.json`・`history.json`・`stock.json`・WAV の書き込み前に、親ディレクトリを `canonicalize` して境界外でないことを確認し、保存対象パスが既存なら `symlink_metadata` でシンボリックリンクでないことを検証する。その上で同一ディレクトリ内に衝突しない一時ファイル（例: `.config.json.tmp.<pid>.<counter>`）を作成して書き込み、`file.sync_all()` 実行後に `std::fs::rename` で置換する。
 
 ## 3. バリデーション・セキュリティ制約
 
