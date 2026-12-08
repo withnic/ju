@@ -1,6 +1,7 @@
 name: CI
 
-# Runs clippy and the tests on every pull request, on Windows and macOS.
+# Runs clippy and the tests on every pull request and push to main, on Windows
+# only. The Windows and macOS packages are built only by the Release workflow.
 # The default features build no native Whisper code, so no CUDA, CMake or
 # model files are needed.
 #
@@ -26,12 +27,8 @@ env:
 
 jobs:
   check:
-    name: clippy and test (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [windows-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+    name: clippy and test (windows)
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
