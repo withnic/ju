@@ -159,6 +159,18 @@ fn spawn_recording_elapsed_ticker(
     });
 }
 
+/// Loads the configured Whisper model on a background thread so model I/O and CUDA/Metal
+/// initialization never block Tauri setup or WebView initialization, then notifies the UI.
+fn spawn_initial_whisper_model_load(app: AppHandle, controller: Arc<AppController>) {
+    if controller.get_config().model_path.trim().is_empty() {
+        return;
+    }
+    std::thread::spawn(move || {
+        let _ = controller.load_model_on_startup();
+        emit_status_events(&app, &controller);
+    });
+}
+
 /// Loads the configured translation model on a background thread so `llama-server` startup and
 /// health polling never block application startup, then notifies the UI of the result.
 fn spawn_initial_translation_model_load(app: AppHandle, controller: Arc<AppController>) {
@@ -262,12 +274,6 @@ pub fn run() -> JuResult<()> {
                 .map_err(|e| e.to_string())?,
             );
 
-            if !config.model_path.trim().is_empty() {
-                if let Err(err) = orchestrator.load_model(&config.model_path) {
-                    startup_errors.push(err.to_string());
-                }
-            }
-
             let exe_path = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("ju"));
 
             let hotkey_reloader: Arc<dyn HotkeyReloader> = Arc::new(TauriHotkeyReloader {
@@ -280,6 +286,16 @@ pub fn run() -> JuResult<()> {
                 orchestrator: Arc::clone(&orchestrator),
                 home_dirs: home_dirs.clone(),
             });
+
+            let controller = Arc::new(
+                AppController::new(Arc::clone(&orchestrator), exe_path, home_dirs.clone())
+                    .with_reloaders(
+                        Some(hotkey_reloader),
+                        Some(Arc::clone(&glossary_reloader) as Arc<dyn GlossaryReloader>),
+                    ),
+            );
+            // Manage controller as early as possible so WebView invoke calls never race `setup()`.
+            app.manage(Arc::clone(&controller));
 
             if !config.glossary_path.trim().is_empty() {
                 if let Err(err) = glossary_reloader.start_watching(&config.glossary_path) {
@@ -307,11 +323,6 @@ pub fn run() -> JuResult<()> {
                 orchestrator.record_error(mask_sensitive_text(&first_err, &home_dirs));
             }
 
-            let controller = Arc::new(
-                AppController::new(Arc::clone(&orchestrator), exe_path, home_dirs)
-                    .with_reloaders(Some(hotkey_reloader), Some(glossary_reloader)),
-            );
-
             let recording_notify = Arc::new(tokio::sync::Notify::new());
             let listener_app = app.handle().clone();
             let listener_controller = Arc::downgrade(&controller);
@@ -331,10 +342,10 @@ pub fn run() -> JuResult<()> {
                 recording_notify,
             );
 
-            app.manage(Arc::clone(&controller));
             presentation::tray::setup_tray(app)?;
             position_badge_window(app.handle(), &config.badge_position);
             emit_status_events(app.handle(), &controller);
+            spawn_initial_whisper_model_load(app.handle().clone(), Arc::clone(&controller));
             spawn_initial_translation_model_load(app.handle().clone(), Arc::clone(&controller));
 
             Ok(())

@@ -126,6 +126,10 @@
     isRecordingHotkey: false,
     hotkeyBeforeRecord: DEFAULT_HOTKEY,
     pendingSingleModifier: null,
+    autoSaveTimer: null,
+    isSaving: false,
+    autoSavePending: false,
+    initialized: false,
   };
 
   function getTauri() {
@@ -357,6 +361,7 @@
       delBtn.addEventListener("click", function () {
         state.config.mode_behaviors.splice(index, 1);
         renderModeBehaviors();
+        scheduleAutoSave(0);
       });
       header.appendChild(title);
       header.appendChild(delBtn);
@@ -371,6 +376,10 @@
       nameInput.addEventListener("input", function () {
         mode.mode_name = nameInput.value;
         title.textContent = mode.mode_name ? "モード: " + mode.mode_name : "新規モード #" + String(index + 1);
+        scheduleAutoSave(400);
+      });
+      nameInput.addEventListener("change", function () {
+        scheduleAutoSave(0);
       });
       grid.appendChild(createField("モード名 (mode_name)", nameInput));
 
@@ -379,6 +388,10 @@
       promptInput.value = mode.initial_prompt || "";
       promptInput.addEventListener("input", function () {
         mode.initial_prompt = promptInput.value.trim() ? promptInput.value : null;
+        scheduleAutoSave(400);
+      });
+      promptInput.addEventListener("change", function () {
+        scheduleAutoSave(0);
       });
       grid.appendChild(createField("初期プロンプト (initial_prompt)", promptInput));
 
@@ -394,6 +407,7 @@
             mode.language_output || "japanese_only",
             function (val) {
               mode.language_output = val;
+              scheduleAutoSave(0);
             }
           )
         )
@@ -407,6 +421,10 @@
       targetLangInput.addEventListener("input", function () {
         const trimmed = targetLangInput.value.trim();
         mode.translation_target_lang = trimmed ? trimmed : null;
+        scheduleAutoSave(400);
+      });
+      targetLangInput.addEventListener("change", function () {
+        scheduleAutoSave(0);
       });
       grid.appendChild(createField("翻訳ターゲット言語 (translation_target_lang・任意)", targetLangInput));
 
@@ -415,6 +433,10 @@
       templateInput.value = mode.bilingual_template || "{ja}\n{en}";
       templateInput.addEventListener("input", function () {
         mode.bilingual_template = templateInput.value;
+        scheduleAutoSave(400);
+      });
+      templateInput.addEventListener("change", function () {
+        scheduleAutoSave(0);
       });
       grid.appendChild(createField("日英テンプレート (bilingual_template)", templateInput));
 
@@ -431,6 +453,7 @@
             mode.paste_shortcut_override || "",
             function (val) {
               mode.paste_shortcut_override = val ? val : null;
+              scheduleAutoSave(0);
             }
           )
         )
@@ -448,6 +471,7 @@
             mode.output_destination || "active_window_paste",
             function (val) {
               mode.output_destination = val;
+              scheduleAutoSave(0);
             }
           )
         )
@@ -458,6 +482,10 @@
       endpointInput.value = mode.endpoint_url || "";
       endpointInput.addEventListener("input", function () {
         mode.endpoint_url = endpointInput.value.trim() ? endpointInput.value.trim() : null;
+        scheduleAutoSave(400);
+      });
+      endpointInput.addEventListener("change", function () {
+        scheduleAutoSave(0);
       });
       grid.appendChild(createField("モード専用エンドポイント URL", endpointInput));
 
@@ -468,16 +496,19 @@
       flags.appendChild(
         createCheckbox("フィラー除去", mode.remove_fillers, function (checked) {
           mode.remove_fillers = checked;
+          scheduleAutoSave(0);
         })
       );
       flags.appendChild(
         createCheckbox("末尾句点除去", mode.strip_trailing_period, function (checked) {
           mode.strip_trailing_period = checked;
+          scheduleAutoSave(0);
         })
       );
       flags.appendChild(
         createCheckbox("このモードを無効化 (disabled)", mode.disabled, function (checked) {
           mode.disabled = checked;
+          scheduleAutoSave(0);
         })
       );
       card.appendChild(flags);
@@ -528,7 +559,8 @@
     renderModeBehaviors();
   }
 
-  function collectConfigFromForm() {
+  function collectConfigFromForm(normalizeFields) {
+    const shouldNormalize = normalizeFields !== false;
     const base = state.config ? JSON.parse(JSON.stringify(state.config)) : {};
     const selectedDevice = document.getElementById("input-device-select").value;
     const defaultEndpoint = document.getElementById("default-endpoint-url").value.trim();
@@ -546,10 +578,12 @@
       DEFAULT_CLIPBOARD_RESTORE_DELAY_MS
     );
 
-    hotkeyEl.value = resolvedHotkey;
-    minDurationEl.value = String(resolvedMinDuration);
-    silenceRmsEl.value = String(resolvedSilenceRms);
-    clipboardDelayEl.value = String(resolvedClipboardDelay);
+    if (shouldNormalize) {
+      hotkeyEl.value = resolvedHotkey;
+      minDurationEl.value = String(resolvedMinDuration);
+      silenceRmsEl.value = String(resolvedSilenceRms);
+      clipboardDelayEl.value = String(resolvedClipboardDelay);
+    }
 
     base.input_device_name = selectedDevice ? selectedDevice : null;
     base.startup_enabled = document.getElementById("startup-enabled").checked;
@@ -561,7 +595,9 @@
     base.default_language_output = getLanguageOutputModeFromUi();
     const targetLangEl = document.getElementById("translation-target-lang");
     const resolvedTargetLang = getTargetLangFromUi();
-    targetLangEl.value = resolvedTargetLang;
+    if (shouldNormalize) {
+      targetLangEl.value = resolvedTargetLang;
+    }
     base.translation_target_lang = resolvedTargetLang;
     base.glossary_path = document.getElementById("glossary-path").value.trim();
     base.hotkey = resolvedHotkey;
@@ -731,17 +767,62 @@
     }
   }
 
-  async function handleSaveConfig() {
+  function hasEmptyModeName(cfg) {
+    return (cfg.mode_behaviors || []).some(function (mode) {
+      return !mode.mode_name || !mode.mode_name.trim();
+    });
+  }
+
+  function scheduleAutoSave(delayMs) {
+    if (!state.initialized || !state.config) return;
+    if (state.autoSaveTimer) {
+      clearTimeout(state.autoSaveTimer);
+      state.autoSaveTimer = null;
+    }
+    const delay = typeof delayMs === "number" ? delayMs : 400;
+    if (delay <= 0) {
+      void runAutoSave();
+    } else {
+      state.autoSaveTimer = setTimeout(function () {
+        state.autoSaveTimer = null;
+        void runAutoSave();
+      }, delay);
+    }
+  }
+
+  async function runAutoSave() {
+    if (!state.config) return;
+    if (state.isSaving) {
+      state.autoSavePending = true;
+      return;
+    }
+
+    const payload = collectConfigFromForm(false);
+    if (hasEmptyModeName(payload)) {
+      setFeedback("モード名を入力すると自動保存されます", false);
+      return;
+    }
+
+    state.isSaving = true;
+    state.autoSavePending = false;
+    setFeedback("保存中…", false);
+    const prevGlossaryPath = state.config.glossary_path || "";
     try {
-      const payload = collectConfigFromForm();
       const saved = await invoke("save_config", { config: payload });
-      applyConfigToForm(saved);
-      await loadGlossarySummary();
-      const status = await invoke("get_status");
-      renderStatus(status);
-      setFeedback("設定を保存しました", false);
+      state.config = JSON.parse(JSON.stringify(saved));
+      if ((saved.glossary_path || "") !== prevGlossaryPath) {
+        await loadGlossarySummary();
+      }
+      renderStatus(await invoke("get_status"));
+      setFeedback("自動保存しました ✓", false);
     } catch (err) {
       setFeedback("保存エラー: " + String(err), true);
+    } finally {
+      state.isSaving = false;
+      if (state.autoSavePending) {
+        state.autoSavePending = false;
+        void runAutoSave();
+      }
     }
   }
 
@@ -1045,7 +1126,7 @@
     const spec = mods.concat([normalized]).join("+");
     input.value = spec;
     stopHotkeyRecording(false);
-    setFeedback("ホットキーを「" + spec + "」に設定しました。「設定を保存」で反映されます", false);
+    scheduleAutoSave(0);
   }
 
   function handleHotkeyCaptureKeyUp(event) {
@@ -1059,7 +1140,7 @@
     if (input && spec) {
       input.value = spec;
       stopHotkeyRecording(false);
-      setFeedback("ホットキーを「" + spec + "」に設定しました。「設定を保存」で反映されます", false);
+      scheduleAutoSave(0);
     }
   }
 
@@ -1092,7 +1173,7 @@
     const input = document.getElementById("hotkey-input");
     if (!input) return;
     input.value = DEFAULT_HOTKEY;
-    setFeedback("ホットキーを既定値「" + DEFAULT_HOTKEY + "」に戻しました。「設定を保存」で反映されます", false);
+    scheduleAutoSave(0);
   }
 
   async function handleReloadModel() {
@@ -1125,11 +1206,46 @@
       });
     });
 
-    document.getElementById("save-config-btn").addEventListener("click", function () {
-      void handleSaveConfig();
-    });
     document.getElementById("refresh-devices-btn").addEventListener("click", function () {
       void loadDevices();
+    });
+    [
+      "input-device-select",
+      "badge-position-select",
+      "startup-enabled",
+      "trigger-mode-select",
+      "restore-clipboard",
+      "default-output-destination",
+      "allow-external-endpoints",
+      "model-path",
+      "translation-model-path",
+      "llama-server-path",
+      "glossary-path",
+    ].forEach(function (id) {
+      const el = document.getElementById(id);
+      if (el) {
+        el.addEventListener("change", function () {
+          scheduleAutoSave(0);
+        });
+      }
+    });
+    [
+      "min-duration-ms",
+      "silence-rms-threshold",
+      "filler-words",
+      "clipboard-restore-delay-ms",
+      "wsl-processes",
+      "default-endpoint-url",
+    ].forEach(function (id) {
+      const el = document.getElementById(id);
+      if (el) {
+        el.addEventListener("input", function () {
+          scheduleAutoSave(400);
+        });
+        el.addEventListener("change", function () {
+          scheduleAutoSave(0);
+        });
+      }
     });
     document.getElementById("browse-model-btn").addEventListener("click", function () {
       void handleBrowseModel();
@@ -1213,6 +1329,21 @@
     });
   }
 
+  async function invokeWithStartupRetry(cmd) {
+    let lastErr;
+    for (let attempt = 0; attempt < 6; attempt += 1) {
+      try {
+        return await invoke(cmd);
+      } catch (err) {
+        lastErr = err;
+        await new Promise(function (resolve) {
+          setTimeout(resolve, 100);
+        });
+      }
+    }
+    throw lastErr;
+  }
+
   async function init() {
     wireEvents();
 
@@ -1224,9 +1355,9 @@
 
     try {
       const [cfgRes, devicesRes, statusRes] = await Promise.allSettled([
-        invoke("get_config"),
+        invokeWithStartupRetry("get_config"),
         invoke("list_input_devices"),
-        invoke("get_status"),
+        invokeWithStartupRetry("get_status"),
       ]);
       state.devices = devicesRes.status === "fulfilled" && devicesRes.value ? devicesRes.value : [];
       if (cfgRes.status === "fulfilled" && cfgRes.value) {
@@ -1238,6 +1369,7 @@
       if (cfgRes.status === "rejected") {
         setFeedback("設定読込失敗: " + String(cfgRes.reason), true);
       }
+      state.initialized = true;
       await loadGlossarySummary();
       await loadDiagnostics();
     } catch (err) {

@@ -282,6 +282,23 @@ impl AppController {
         res
     }
 
+    /// Initial non-blocking startup load of the configured Whisper model.
+    ///
+    /// Does nothing when `model_path` is empty, keeps unrelated errors intact on success,
+    /// and transitions to `Error` on failure only when no recording session is active.
+    pub fn load_model_on_startup(&self) -> JuResult<()> {
+        let model_path = self.orchestrator.config().model_path;
+        if model_path.trim().is_empty() {
+            return Ok(());
+        }
+        let res = self.orchestrator.load_model_quietly(&model_path);
+        if let Err(err) = &res {
+            self.orchestrator
+                .record_error_if_inactive(mask_sensitive_text(&err.to_string(), &self.home_dirs));
+        }
+        res.map(|_| ())
+    }
+
     /// Stops the `llama-server` child process and releases the translation model, then
     /// switches the global `default_language_output` back to [`LanguageOutputMode::JapaneseOnly`]
     /// (persisted to `config.json`) so the next recording does not fail on a missing model.

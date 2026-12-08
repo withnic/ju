@@ -260,6 +260,16 @@ impl Orchestrator {
         }
     }
 
+    /// Loads the Whisper model for the non-blocking startup path without touching unrelated
+    /// errors or interrupting an active recording session on failure.
+    pub fn load_model_quietly(&self, model_path: &str) -> JuResult<ComputeBackend> {
+        let mut engine = self
+            .whisper_engine
+            .lock()
+            .map_err(|_| JuError::InferenceError("whisper engine lock poisoned".to_string()))?;
+        engine.load_model(model_path)
+    }
+
     /// Reloads the currently configured Whisper GGUF model from disk.
     pub fn reload_model(&self) -> JuResult<ComputeBackend> {
         let res = {
