@@ -13,7 +13,7 @@ use std::time::Duration;
 use global_hotkey::GlobalHotKeyEvent;
 use ju_core::features::glossary::model::VoiceGlossary;
 use ju_core::shared::error::{JuError, JuResult};
-use tauri::{AppHandle, Manager, WindowEvent};
+use tauri::{AppHandle, Manager, RunEvent, WindowEvent};
 
 use crate::infra::audio_capture::CpalAudioCapture;
 use crate::infra::glossary_watcher::{
@@ -32,8 +32,10 @@ use crate::infra::SystemClock;
 use crate::presentation::badge::position_badge_window;
 use crate::presentation::commands::{
     emit_status_events, get_config, get_diagnostics, get_glossary_summary, get_history, get_status,
-    list_input_devices, pick_glossary_file, pick_model_file, reload_model, save_config,
-    AppController, GlossaryReloader, HotkeyReloader,
+    list_input_devices, pick_glossary_file, pick_llama_server_file, pick_model_file,
+    pick_translation_model_file, reload_model, reload_translation_model, save_config,
+    set_default_language_output, unload_translation_model, AppController, GlossaryReloader,
+    HotkeyReloader,
 };
 use crate::presentation::{collect_env_home_dirs, mask_sensitive_text};
 
@@ -153,6 +155,30 @@ fn spawn_recording_elapsed_ticker(
             }
             notify.notified().await;
         }
+    });
+}
+
+/// Loads the configured translation model on a background thread so `llama-server` startup and
+/// health polling never block application startup, then notifies the UI of the result.
+fn spawn_initial_translation_model_load(app: AppHandle, controller: Arc<AppController>) {
+    if controller
+        .get_config()
+        .translation_model_path
+        .trim()
+        .is_empty()
+    {
+        return;
+    }
+    std::thread::spawn(move || {
+        let orchestrator = Arc::clone(controller.orchestrator());
+        let earlier_error = orchestrator.last_error();
+        if controller.reload_translation_model().is_ok() {
+            // A successful load clears errors; keep earlier startup errors visible.
+            if let Some(message) = earlier_error {
+                orchestrator.record_error(message);
+            }
+        }
+        emit_status_events(&app, &controller);
     });
 }
 
@@ -279,6 +305,7 @@ pub fn run() -> JuResult<()> {
             presentation::tray::setup_tray(app)?;
             position_badge_window(app.handle());
             emit_status_events(app.handle(), &controller);
+            spawn_initial_translation_model_load(app.handle().clone(), Arc::clone(&controller));
 
             Ok(())
         })
@@ -302,10 +329,25 @@ pub fn run() -> JuResult<()> {
             get_glossary_summary,
             get_history,
             get_diagnostics,
-            get_status
+            get_status,
+            reload_translation_model,
+            unload_translation_model,
+            set_default_language_output,
+            pick_translation_model_file,
+            pick_llama_server_file
         ]);
 
-    builder
-        .run(tauri::generate_context!())
-        .map_err(|err| JuError::OutputError(format!("Tauri runtime error: {err}")))
+    let app = builder
+        .build(tauri::generate_context!())
+        .map_err(|err| JuError::OutputError(format!("Tauri runtime error: {err}")))?;
+    app.run(|app_handle, event| {
+        if let RunEvent::Exit = event {
+            // Resident threads keep `Arc<Orchestrator>` alive, so `Drop` never runs on exit;
+            // stop the `llama-server` child process explicitly.
+            if let Some(controller) = app_handle.try_state::<Arc<AppController>>() {
+                controller.unload_translation_model();
+            }
+        }
+    });
+    Ok(())
 }

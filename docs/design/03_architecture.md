@@ -41,7 +41,7 @@ src-tauri/src/                   # 【本体クレート】
 ├── presentation/                # 【1層目 Presentation】薄い入出力アダプタ
 │   ├── mod.rs
 │   ├── commands.rs              # Tauri invoke コマンド（入力検証 → Core/Orchestrator 呼び出し → DTO 返却）
-│   ├── tray.rs                  # トレイアイコン・常駐メニュー（設定/再読込/履歴/終了）
+│   ├── tray.rs                  # トレイアイコン・常駐メニュー（設定/モデル再読込/翻訳モデル再読込/出力言語切替/履歴/終了）
 │   └── badge.rs                 # 非フォーカス最前面状態バッジウィンドウ制御
 └── infra/                       # 【3層目 Infra】OS・I/O・外部接続・オーケストレーション
     ├── mod.rs

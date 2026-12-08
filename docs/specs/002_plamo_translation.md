@@ -139,11 +139,11 @@
 
 ### Phase 6: Presentation・UI・トレイ・結合シナリオ
 
-- [ ] `AppController` と Tauri コマンドに非同期 `reload_translation_model`・`unload_translation_model`・`set_default_language_output`・`pick_translation_model_file` が追加され、`AppStatus` に `translation_model_loaded` と `default_language_output`、`get_diagnostics` にホームパスマスク済み翻訳状態・パスが含まれること
-- [ ] タスクトレイメニューから「日本語のみ / 英語のみ / 日英同時」の切替と「翻訳モデル再読込」が実行でき、`set_default_language_output` / `save_config` の双方で設定ファイル永続化・トレイチェック状態・UI 状態通知が双方向同期し、`MENU_QUIT` / `RunEvent::Exit` で `unload_translation_model` が明示実行されること
-- [ ] 設定画面（`ui/index.html`, `ui/app.js`, `ui/styles.css`）から翻訳 GGUF モデルパス設定・参照・再読込・停止（アンロード）、`llama-server` 任意パス設定、全体の既定出力言語および `translation_target_lang` 設定が行え、裏で `llama-server`（`127.0.0.1`・空きポート自動選択）が起動・停止する旨の注意書きが表示され、`textContent` のみで XSS が防止されていること
-- [ ] モック `WhisperEngine`・モック `TranslationEngine`・偽時計を用いた結合シナリオテスト（日本語のみ翻訳スキップ、フィラー/辞書置換後の PLaMo 英訳と `EndpointPayload` の `source_text`/`translated_text`/`target_lang`/`audio` 出力、日英同時出力＋`EndpointPayload` 送信、翻訳失敗時のエラー停止と日本語誤出力防止、`unload_translation_model` / 翻訳パス空保存時のアンロードで `translation_model_loaded == false` へ戻ること、不正 `translation_target_lang` / パストラバーサル拒否）が実時間待機なしでパスすること
-- [ ] `reifu hook verify` がエラー 0 で完了し、`BLOCKED_REPORT.md` が生成されていないこと
+- [x] `AppController` と Tauri コマンドに非同期 `reload_translation_model`・`unload_translation_model`・`set_default_language_output`・`pick_translation_model_file` が追加され、`AppStatus` に `translation_model_loaded` と `default_language_output`、`get_diagnostics` にホームパスマスク済み翻訳状態・パスが含まれること
+- [x] タスクトレイメニューから「日本語のみ / 英語のみ / 日英同時」の切替と「翻訳モデル再読込」が実行でき、`set_default_language_output` / `save_config` の双方で設定ファイル永続化・トレイチェック状態・UI 状態通知が双方向同期し、`MENU_QUIT` / `RunEvent::Exit` で `unload_translation_model` が明示実行されること
+- [x] 設定画面（`ui/index.html`, `ui/app.js`, `ui/styles.css`）から翻訳 GGUF モデルパス設定・参照・再読込・停止（アンロード）、`llama-server` 任意パス設定、全体の既定出力言語および `translation_target_lang` 設定が行え、裏で `llama-server`（`127.0.0.1`・空きポート自動選択）が起動・停止する旨の注意書きが表示され、`textContent` のみで XSS が防止されていること
+- [x] モック `WhisperEngine`・モック `TranslationEngine`・偽時計を用いた結合シナリオテスト（日本語のみ翻訳スキップ、フィラー/辞書置換後の PLaMo 英訳と `EndpointPayload` の `source_text`/`translated_text`/`target_lang`/`audio` 出力、日英同時出力＋`EndpointPayload` 送信、翻訳失敗時のエラー停止と日本語誤出力防止、`unload_translation_model` / 翻訳パス空保存時のアンロードで `translation_model_loaded == false` へ戻ること、不正 `translation_target_lang` / パストラバーサル拒否）が実時間待機なしでパスすること
+- [x] `reifu hook verify` がエラー 0 で完了し、`BLOCKED_REPORT.md` が生成されていないこと
 
 ### 手動確認項目（実機環境）
 

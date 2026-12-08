@@ -5,6 +5,8 @@
   const DEFAULT_MIN_DURATION_MS = 250;
   const DEFAULT_SILENCE_RMS_THRESHOLD = 0.01;
   const DEFAULT_CLIPBOARD_RESTORE_DELAY_MS = 150;
+  const DEFAULT_TRANSLATION_TARGET_LANG = "en";
+  const LANGUAGE_OUTPUT_VALUES = ["japanese_only", "english_translation_only", "bilingual_ja_en"];
 
   function parseNumberOrDefault(raw, fallback) {
     if (raw === null || raw === undefined) return fallback;
@@ -93,6 +95,25 @@
         modelText.textContent = "モデル状態: 読込済み (" + backend + ")";
       } else {
         modelText.textContent = "モデル状態: 未読込";
+      }
+    }
+
+    const translationText = document.getElementById("translation-model-status-text");
+    if (translationText) {
+      const loaded = Boolean(status.translation_model_loaded);
+      translationText.textContent = loaded
+        ? "翻訳モデル状態: 読込済み (llama-server 稼働中)"
+        : "翻訳モデル状態: 未読込 (llama-server 停止中)";
+      translationText.classList.toggle("status-text--loaded", loaded);
+    }
+
+    if (status.default_language_output && LANGUAGE_OUTPUT_VALUES.indexOf(status.default_language_output) >= 0) {
+      const langSelect = document.getElementById("default-language-output");
+      if (langSelect && langSelect.value !== status.default_language_output) {
+        langSelect.value = status.default_language_output;
+      }
+      if (state.config) {
+        state.config.default_language_output = status.default_language_output;
       }
     }
 
@@ -273,6 +294,17 @@
         )
       );
 
+      const targetLangInput = document.createElement("input");
+      targetLangInput.type = "text";
+      targetLangInput.maxLength = 16;
+      targetLangInput.placeholder = "空欄: 全体設定を継承";
+      targetLangInput.value = mode.translation_target_lang || "";
+      targetLangInput.addEventListener("input", function () {
+        const trimmed = targetLangInput.value.trim();
+        mode.translation_target_lang = trimmed ? trimmed : null;
+      });
+      grid.appendChild(createField("翻訳ターゲット言語 (translation_target_lang・任意)", targetLangInput));
+
       const templateInput = document.createElement("textarea");
       templateInput.rows = 2;
       templateInput.value = mode.bilingual_template || "{ja}\n{en}";
@@ -355,6 +387,11 @@
 
     document.getElementById("startup-enabled").checked = Boolean(cfg.startup_enabled);
     document.getElementById("model-path").value = cfg.model_path || "";
+    document.getElementById("translation-model-path").value = cfg.translation_model_path || "";
+    document.getElementById("llama-server-path").value = cfg.llama_server_path || "";
+    document.getElementById("default-language-output").value = cfg.default_language_output || "japanese_only";
+    document.getElementById("translation-target-lang").value =
+      cfg.translation_target_lang || DEFAULT_TRANSLATION_TARGET_LANG;
     document.getElementById("glossary-path").value = cfg.glossary_path || "";
     document.getElementById("hotkey-input").value = cfg.hotkey || DEFAULT_HOTKEY;
     document.getElementById("trigger-mode-select").value = cfg.trigger_mode || "hold";
@@ -403,6 +440,14 @@
     base.input_device_name = selectedDevice ? selectedDevice : null;
     base.startup_enabled = document.getElementById("startup-enabled").checked;
     base.model_path = document.getElementById("model-path").value.trim();
+    base.translation_model_path = document.getElementById("translation-model-path").value.trim();
+    const llamaServerPath = document.getElementById("llama-server-path").value.trim();
+    base.llama_server_path = llamaServerPath ? llamaServerPath : null;
+    base.default_language_output = document.getElementById("default-language-output").value;
+    const targetLangEl = document.getElementById("translation-target-lang");
+    const resolvedTargetLang = targetLangEl.value.trim() || DEFAULT_TRANSLATION_TARGET_LANG;
+    targetLangEl.value = resolvedTargetLang;
+    base.translation_target_lang = resolvedTargetLang;
     base.glossary_path = document.getElementById("glossary-path").value.trim();
     base.hotkey = resolvedHotkey;
     base.trigger_mode = document.getElementById("trigger-mode-select").value;
@@ -416,8 +461,10 @@
     base.default_endpoint_url = defaultEndpoint ? defaultEndpoint : null;
     base.allow_external_endpoints = document.getElementById("allow-external-endpoints").checked;
     base.mode_behaviors = (base.mode_behaviors || []).map(function (mode) {
+      const targetLang = typeof mode.translation_target_lang === "string" ? mode.translation_target_lang.trim() : "";
       return Object.assign({}, mode, {
         mode_name: (mode.mode_name || "").trim(),
+        translation_target_lang: targetLang ? targetLang : null,
       });
     });
     return base;
@@ -588,6 +635,88 @@
       }
     } catch (err) {
       setFeedback("辞書選択失敗: " + String(err), true);
+    }
+  }
+
+  async function handleBrowseTranslationModel() {
+    const input = document.getElementById("translation-model-path");
+    if (!input) return;
+    try {
+      const selected = await invoke("pick_translation_model_file", {
+        initialPath: input.value.trim() || null,
+      });
+      if (typeof selected === "string" && selected.length > 0) {
+        input.value = selected;
+        setFeedback("翻訳モデルを選択しました。「翻訳モデル再読込」で読み込まれます", false);
+      }
+    } catch (err) {
+      setFeedback("翻訳モデル選択失敗: " + String(err), true);
+    }
+  }
+
+  async function handleBrowseLlamaServer() {
+    const input = document.getElementById("llama-server-path");
+    if (!input) return;
+    try {
+      const selected = await invoke("pick_llama_server_file", {
+        initialPath: input.value.trim() || null,
+      });
+      if (typeof selected === "string" && selected.length > 0) {
+        input.value = selected;
+        setFeedback("llama-server を選択しました。「設定を保存」または「翻訳モデル再読込」で反映されます", false);
+      }
+    } catch (err) {
+      setFeedback("llama-server 選択失敗: " + String(err), true);
+    }
+  }
+
+  async function handleReloadTranslationModel() {
+    const btn = document.getElementById("reload-translation-model-btn");
+    if (btn) btn.disabled = true;
+    try {
+      const payload = collectConfigFromForm();
+      const saved = await invoke("save_config", { config: payload });
+      applyConfigToForm(saved);
+      setFeedback("翻訳モデルを読み込んでいます (llama-server 起動中)…", false);
+      const res = await invoke("reload_translation_model");
+      renderStatus(await invoke("get_status"));
+      setFeedback("翻訳モデルを読み込みました (" + String(res.model_path) + ")", false);
+    } catch (err) {
+      try {
+        renderStatus(await invoke("get_status"));
+      } catch (_ignored) {
+        // keep the original error visible
+      }
+      setFeedback("翻訳モデル読込失敗: " + String(err), true);
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  async function handleUnloadTranslationModel() {
+    try {
+      await invoke("unload_translation_model");
+      renderStatus(await invoke("get_status"));
+      setFeedback("翻訳モデルを停止しました (llama-server 終了)", false);
+    } catch (err) {
+      setFeedback("翻訳モデル停止失敗: " + String(err), true);
+    }
+  }
+
+  async function handleDefaultLanguageOutputChange() {
+    const select = document.getElementById("default-language-output");
+    if (!select || LANGUAGE_OUTPUT_VALUES.indexOf(select.value) < 0) return;
+    try {
+      const saved = await invoke("set_default_language_output", { mode: select.value });
+      if (state.config && saved) {
+        state.config.default_language_output = saved.default_language_output;
+      }
+      setFeedback("既定出力言語を変更しました", false);
+    } catch (err) {
+      if (state.config) {
+        select.value = state.config.default_language_output || "japanese_only";
+      }
+      setFeedback("既定出力言語の変更失敗: " + String(err), true);
     }
   }
 
@@ -815,6 +944,21 @@
     document.getElementById("reload-model-btn").addEventListener("click", function () {
       void handleReloadModel();
     });
+    document.getElementById("browse-translation-model-btn").addEventListener("click", function () {
+      void handleBrowseTranslationModel();
+    });
+    document.getElementById("browse-llama-server-btn").addEventListener("click", function () {
+      void handleBrowseLlamaServer();
+    });
+    document.getElementById("reload-translation-model-btn").addEventListener("click", function () {
+      void handleReloadTranslationModel();
+    });
+    document.getElementById("unload-translation-model-btn").addEventListener("click", function () {
+      void handleUnloadTranslationModel();
+    });
+    document.getElementById("default-language-output").addEventListener("change", function () {
+      void handleDefaultLanguageOutputChange();
+    });
     document.getElementById("hotkey-input").addEventListener("click", function () {
       if (!state.isRecordingHotkey) {
         startHotkeyRecording();
@@ -841,6 +985,7 @@
         mode_name: "",
         initial_prompt: null,
         language_output: "japanese_only",
+        translation_target_lang: null,
         bilingual_template: "{ja}\n{en}",
         remove_fillers: true,
         strip_trailing_period: false,

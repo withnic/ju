@@ -29,6 +29,7 @@
 
 2. **タスクトレイメニュー拡張（`src-tauri/src/presentation/tray.rs`）**:
    * トレイメニューに出力言語のワンクリック切替項目（`CheckMenuItem`：「出力: 日本語のみ」「出力: 英語のみ」「出力: 日英同時」）および「翻訳モデル再読込」を追加し、`CheckMenuItem` ハンドルを管理状態に保持する。
+   * 参考シグネチャ（Tauri v2 `tauri::menu::CheckMenuItem`）: `CheckMenuItem::with_id(app, id, text, enabled, checked, None::<&str>)` および `item.set_checked(bool) -> tauri::Result<()>`（`~/.cargo/registry` 等のワークスペース外ディレクトリは参照せず、型確認は `cargo check` で行うこと）。
    * 言語出力項目クリック時に `AppController::set_default_language_output` を呼び出して即座に設定保存し、`set_default_language_output` と `save_config` の双方からトレイのチェック表示および設定画面の状態イベントを双方向同期する。
    * `MENU_QUIT` ハンドラでは `app.exit(0)` の前に `unload_translation_model()` を明示呼び出しする。
 

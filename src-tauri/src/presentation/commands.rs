@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use ju_core::features::config::model::{AppConfig, TranscriptionRecord};
+use ju_core::features::config::model::{AppConfig, LanguageOutputMode, TranscriptionRecord};
 use ju_core::features::config::service::{validate_config, validate_path_lexical};
 use ju_core::features::glossary::model::VoiceGlossary;
 use ju_core::features::routing::model::TargetOs;
@@ -17,6 +17,7 @@ use crate::presentation::badge::{
     badge_view_model_from_state, BadgeViewModel, BADGE_STATE_EVENT, STATUS_UPDATED_EVENT,
 };
 use crate::presentation::mask_sensitive_text;
+use crate::presentation::tray::sync_language_output_checks;
 
 /// Hook for re-registering global hotkeys when `AppConfig.hotkey` changes.
 pub trait HotkeyReloader: Send + Sync {
@@ -51,6 +52,13 @@ pub struct ReloadModelResult {
     pub model_path: String,
 }
 
+/// Result returned when loading or reloading the PLaMo translation GGUF model.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReloadTranslationModelResult {
+    /// Home-directory-masked path of the loaded translation model.
+    pub model_path: String,
+}
+
 /// Current runtime status and accessibility guidance exposed to the UI.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppStatus {
@@ -61,6 +69,8 @@ pub struct AppStatus {
     pub accessibility_guidance: Option<String>,
     pub model_loaded: bool,
     pub model_backend: Option<ComputeBackend>,
+    pub translation_model_loaded: bool,
+    pub default_language_output: LanguageOutputMode,
     pub last_error: Option<String>,
 }
 
@@ -142,6 +152,12 @@ impl AppController {
 
         self.orchestrator.update_config(new_config.clone())?;
 
+        if !prev.translation_model_path.trim().is_empty()
+            && new_config.translation_model_path.trim().is_empty()
+        {
+            self.orchestrator.unload_translation_model();
+        }
+
         if new_config.hotkey != prev.hotkey {
             if let Some(reloader) = &self.hotkey_reloader {
                 if let Err(err) = reloader.register_hotkey(&new_config.hotkey) {
@@ -204,6 +220,50 @@ impl AppController {
         })
     }
 
+    /// Loads or reloads the configured PLaMo translation GGUF model (restarting `llama-server`).
+    pub fn reload_translation_model(&self) -> JuResult<ReloadTranslationModelResult> {
+        let config = self.orchestrator.config();
+        let model_path = config.translation_model_path;
+        if model_path.trim().is_empty() {
+            let msg = "translation_model_path is empty; specify a PLaMo GGUF file before reloading"
+                .to_string();
+            self.orchestrator.record_error(msg.clone());
+            return Err(JuError::ValidationError(msg));
+        }
+
+        if let Err(err) = self
+            .orchestrator
+            .load_translation_model(&model_path, config.llama_server_path.as_deref())
+        {
+            self.orchestrator
+                .record_error(mask_sensitive_text(&err.to_string(), &self.home_dirs));
+            return Err(err);
+        }
+
+        let resolved_display = self
+            .orchestrator
+            .loaded_translation_model_path()
+            .and_then(|p| p.to_str().map(str::to_string))
+            .unwrap_or(model_path);
+
+        Ok(ReloadTranslationModelResult {
+            model_path: mask_sensitive_text(&resolved_display, &self.home_dirs),
+        })
+    }
+
+    /// Stops the `llama-server` child process and releases the translation model.
+    pub fn unload_translation_model(&self) {
+        self.orchestrator.unload_translation_model();
+    }
+
+    /// Updates and persists the global default [`LanguageOutputMode`].
+    pub fn set_default_language_output(&self, mode: LanguageOutputMode) -> JuResult<AppConfig> {
+        let mut updated = self.orchestrator.config();
+        updated.default_language_output = mode;
+        self.orchestrator.update_config(updated.clone())?;
+        Ok(updated)
+    }
+
     /// Lists available audio input devices.
     pub fn list_input_devices(&self) -> JuResult<Vec<AudioDeviceInfo>> {
         self.orchestrator.list_input_devices()
@@ -251,6 +311,15 @@ impl AppController {
         } else {
             mask_sensitive_text(&config.glossary_path, &self.home_dirs)
         };
+        let translation_model_path_masked = if config.translation_model_path.trim().is_empty() {
+            "(not configured)".to_string()
+        } else {
+            mask_sensitive_text(&config.translation_model_path, &self.home_dirs)
+        };
+        let llama_server_path_masked = match config.llama_server_path.as_deref() {
+            Some(path) if !path.trim().is_empty() => mask_sensitive_text(path, &self.home_dirs),
+            _ => "(auto-detect)".to_string(),
+        };
         let backend_str = status
             .model_backend
             .map(|b| format!("{b:?}").to_ascii_lowercase())
@@ -270,6 +339,20 @@ impl AppController {
             format!("model_loaded: {}", status.model_loaded),
             format!("model_backend: {backend_str}"),
             format!("model_path: {model_path_masked}"),
+            format!(
+                "translation_model_loaded: {}",
+                status.translation_model_loaded
+            ),
+            format!("translation_model_path: {translation_model_path_masked}"),
+            format!("llama_server_path: {llama_server_path_masked}"),
+            format!(
+                "default_language_output: {:?}",
+                config.default_language_output
+            ),
+            format!(
+                "translation_target_lang: {}",
+                config.translation_target_lang
+            ),
             format!("glossary_path: {glossary_path_masked}"),
             format!("glossary_terms: {}", glossary.terms.len()),
             format!("glossary_modes: {}", glossary.app_modes.len()),
@@ -316,6 +399,8 @@ impl AppController {
 
         let model_backend = self.orchestrator.active_backend();
         let model_loaded = self.orchestrator.loaded_model_path().is_some();
+        let translation_model_loaded = self.orchestrator.is_translation_model_loaded();
+        let default_language_output = self.orchestrator.config().default_language_output;
         let last_error = self
             .orchestrator
             .last_error()
@@ -329,14 +414,17 @@ impl AppController {
             accessibility_guidance,
             model_loaded,
             model_backend,
+            translation_model_loaded,
+            default_language_output,
             last_error,
         }
     }
 }
 
-/// Emits current badge and full status events to all Tauri windows.
+/// Emits current badge and full status events to all Tauri windows and syncs tray check marks.
 pub fn emit_status_events(app: &AppHandle, controller: &AppController) {
     let status = controller.get_status();
+    sync_language_output_checks(app, &status.default_language_output, false);
     let _ = app.emit(BADGE_STATE_EVENT, &status.badge);
     let _ = app.emit(STATUS_UPDATED_EVENT, &status);
 }
@@ -374,6 +462,40 @@ pub fn reload_model(
     })?;
     emit_status_events(&app, &controller);
     Ok(res)
+}
+
+#[tauri::command]
+pub async fn reload_translation_model(
+    app: AppHandle,
+    controller: State<'_, Arc<AppController>>,
+) -> Result<ReloadTranslationModelResult, String> {
+    let worker = Arc::clone(&controller);
+    let joined =
+        tauri::async_runtime::spawn_blocking(move || worker.reload_translation_model()).await;
+    emit_status_events(&app, &controller);
+    match joined {
+        Ok(res) => res.map_err(|err| map_cmd_err(err, controller.home_dirs())),
+        Err(err) => Err(format!("translation model reload task failed: {err}")),
+    }
+}
+
+#[tauri::command]
+pub fn unload_translation_model(app: AppHandle, controller: State<'_, Arc<AppController>>) {
+    controller.unload_translation_model();
+    emit_status_events(&app, &controller);
+}
+
+#[tauri::command]
+pub fn set_default_language_output(
+    app: AppHandle,
+    controller: State<'_, Arc<AppController>>,
+    mode: LanguageOutputMode,
+) -> Result<AppConfig, String> {
+    let res = controller
+        .set_default_language_output(mode)
+        .map_err(|err| map_cmd_err(err, controller.home_dirs()));
+    emit_status_events(&app, &controller);
+    res
 }
 
 #[tauri::command]
@@ -471,6 +593,37 @@ pub async fn pick_glossary_file(
         "Toranomaki 辞書 (YAML) を選択",
         "YAML Glossary",
         &["yaml", "yml"],
+        initial_path,
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn pick_translation_model_file(
+    window: WebviewWindow,
+    initial_path: Option<String>,
+) -> Result<Option<String>, String> {
+    pick_single_file(
+        window,
+        "翻訳モデルを選択 (PLaMo 3 Translate GGUF)",
+        "PLaMo Translate Model (*.gguf)",
+        &["gguf"],
+        initial_path,
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn pick_llama_server_file(
+    window: WebviewWindow,
+    initial_path: Option<String>,
+) -> Result<Option<String>, String> {
+    let extensions: &[&str] = if cfg!(windows) { &["exe"] } else { &["*"] };
+    pick_single_file(
+        window,
+        "llama-server 実行ファイルを選択",
+        "llama-server",
+        extensions,
         initial_path,
     )
     .await
