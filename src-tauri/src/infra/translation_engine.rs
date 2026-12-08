@@ -257,6 +257,7 @@ fn run_http_worker(receiver: mpsc::Receiver<HttpJob>) {
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
+        .pool_max_idle_per_host(0)
         .build();
 
     let (runtime, client) = match (runtime, client) {
@@ -294,6 +295,7 @@ async fn execute_http_job(
             .body(body.clone()),
     };
     let response = builder
+        .header(reqwest::header::CONNECTION, "close")
         .header(
             reqwest::header::AUTHORIZATION,
             bearer_authorization_value(&job.bearer_token),
@@ -304,30 +306,58 @@ async fn execute_http_job(
         .map_err(|err| {
             JuError::InferenceError(format!(
                 "llama-server request failed: {}",
-                describe_reqwest_error(&err)
+                describe_reqwest_error(err, &job.bearer_token)
             ))
         })?;
     let status = response.status().as_u16();
     let body = response.text().await.map_err(|err| {
         JuError::InferenceError(format!(
             "failed to read llama-server response: {}",
-            describe_reqwest_error(&err)
+            describe_reqwest_error(err, &job.bearer_token)
         ))
     })?;
     Ok(TranslationHttpResponse { status, body })
 }
 
-fn describe_reqwest_error(err: &reqwest::Error) -> &'static str {
-    if err.is_timeout() {
-        "timed out"
-    } else if err.is_connect() {
-        "connection failed"
-    } else if err.is_redirect() {
-        "unexpected redirect"
-    } else if err.is_body() || err.is_decode() {
-        "invalid response body"
+fn redact_token(raw: &str, bearer_token: &str) -> String {
+    if bearer_token.is_empty() {
+        raw.to_string()
     } else {
-        "transport error"
+        raw.replace(bearer_token, REDACTED)
+    }
+}
+
+fn format_error_chain(err: reqwest::Error) -> String {
+    use std::error::Error as _;
+
+    let mut parts = Vec::new();
+    let mut current = err.source();
+    while let Some(source) = current {
+        let text = source.to_string();
+        if !text.is_empty() && parts.last().is_none_or(|prev| prev != &text) {
+            parts.push(text);
+        }
+        current = source.source();
+    }
+    if parts.is_empty() {
+        err.without_url().to_string()
+    } else {
+        parts.join(": ")
+    }
+}
+
+fn describe_reqwest_error(err: reqwest::Error, bearer_token: &str) -> String {
+    if err.is_timeout() {
+        "timed out".to_string()
+    } else if err.is_connect() {
+        "connection failed".to_string()
+    } else if err.is_redirect() {
+        "unexpected redirect".to_string()
+    } else if err.is_body() || err.is_decode() {
+        "invalid response body".to_string()
+    } else {
+        let detail = redact_token(&format_error_chain(err), bearer_token);
+        format!("transport error ({detail})")
     }
 }
 
@@ -797,6 +827,17 @@ impl LlamaServerTranslationEngine {
         }
     }
 
+    fn inspect_server_failure(&self) -> (Option<String>, String) {
+        let mut guard = match self.server.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        match guard.as_mut() {
+            Some(server) => (server.process.try_exit_status(), server.stderr_summary()),
+            None => (None, String::new()),
+        }
+    }
+
     fn wait_until_healthy(&self, server: &mut RunningServer) -> JuResult<()> {
         let health_url = format!("{}/health", server.base_url());
         let attempts = self.poll.max_attempts.max(1);
@@ -939,13 +980,33 @@ impl TranslationEngine for LlamaServerTranslationEngine {
         };
 
         let body = build_plamo_chat_request(request).to_string();
-        let response = self
+        let response = match self
             .http
-            .post_json(&url, &api_key, &body, self.poll.translate_timeout)?;
+            .post_json(&url, &api_key, &body, self.poll.translate_timeout)
+        {
+            Ok(resp) => resp,
+            Err(err) => {
+                let (exit_status, stderr) = self.inspect_server_failure();
+                let base_message = match exit_status {
+                    Some(status) => format!(
+                        "llama-server exited during translation ({status}); reload the translation model"
+                    ),
+                    None => match err {
+                        JuError::InferenceError(msg) => msg,
+                        other => other.to_string(),
+                    },
+                };
+                return Err(JuError::InferenceError(with_stderr(base_message, &stderr)));
+            }
+        };
         if response.status != 200 {
-            return Err(JuError::InferenceError(format!(
-                "llama-server translation request failed with HTTP status {}",
-                response.status
+            let (_, stderr) = self.inspect_server_failure();
+            return Err(JuError::InferenceError(with_stderr(
+                format!(
+                    "llama-server translation request failed with HTTP status {}",
+                    response.status
+                ),
+                &stderr,
             )));
         }
         extract_plamo_chat_response(&response.body)
@@ -1145,6 +1206,8 @@ mod tests {
         health_failures_before_ready: AtomicUsize,
         chat_status: Mutex<u16>,
         chat_body: Mutex<String>,
+        post_error: Mutex<Option<String>>,
+        post_exit_target: Mutex<Option<(Arc<Mutex<FakeProcessState>>, String)>>,
         calls: Mutex<Vec<RecordedHttp>>,
     }
 
@@ -1157,6 +1220,8 @@ mod tests {
                     r#"{"choices":[{"message":{"role":"assistant","content":" Hello world "}}]}"#
                         .to_string(),
                 ),
+                post_error: Mutex::new(None),
+                post_exit_target: Mutex::new(None),
                 calls: Mutex::new(Vec::new()),
             }
         }
@@ -1209,6 +1274,12 @@ mod tests {
                 authorization: bearer_authorization_value(bearer_token),
                 body: Some(body.to_string()),
             });
+            if let Some((target, exit_status)) = self.post_exit_target.lock().unwrap().take() {
+                target.lock().unwrap().exited = Some(exit_status);
+            }
+            if let Some(err_msg) = self.post_error.lock().unwrap().clone() {
+                return Err(JuError::InferenceError(err_msg));
+            }
             Ok(TranslationHttpResponse {
                 status: *self.chat_status.lock().unwrap(),
                 body: self.chat_body.lock().unwrap().clone(),
@@ -1640,6 +1711,161 @@ mod tests {
         assert!(client
             .get("http://example.com/health", "t", Duration::from_millis(10))
             .is_err());
+    }
+
+    #[test]
+    fn reqwest_client_handles_server_closing_connection_between_get_and_post() {
+        use std::io::Write;
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let server = thread::spawn(move || {
+            // 1. Accept /health GET, omit Connection: close header, and close socket immediately.
+            let (mut health_stream, _) = listener.accept().expect("accept health");
+            health_stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .expect("timeout");
+            let mut buf = [0u8; 1024];
+            let mut health_req = Vec::new();
+            while !String::from_utf8_lossy(&health_req).contains("\r\n\r\n") {
+                let n = health_stream.read(&mut buf).expect("read health");
+                if n == 0 {
+                    break;
+                }
+                health_req.extend_from_slice(&buf[..n]);
+            }
+            let health_body = r#"{"status":"ok"}"#;
+            let health_resp = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{health_body}",
+                health_body.len()
+            );
+            health_stream
+                .write_all(health_resp.as_bytes())
+                .expect("write health");
+            drop(health_stream);
+
+            // 2. Accept /v1/chat/completions POST on a fresh TCP connection.
+            let (mut chat_stream, _) = listener.accept().expect("accept chat");
+            chat_stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .expect("timeout");
+            let mut chat_req = Vec::new();
+            loop {
+                let n = chat_stream.read(&mut buf).expect("read chat");
+                if n == 0 {
+                    break;
+                }
+                chat_req.extend_from_slice(&buf[..n]);
+                let text = String::from_utf8_lossy(&chat_req);
+                if let Some(head_end) = text.find("\r\n\r\n") {
+                    let content_length = text[..head_end]
+                        .lines()
+                        .find_map(|l| {
+                            l.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .map(|v| v.trim().parse::<usize>().unwrap_or(0))
+                        })
+                        .unwrap_or(0);
+                    if chat_req.len() >= head_end + 4 + content_length {
+                        break;
+                    }
+                }
+            }
+            let chat_body = r#"{"choices":[{"message":{"content":"Translated text"}}]}"#;
+            let chat_resp = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{chat_body}",
+                chat_body.len()
+            );
+            chat_stream
+                .write_all(chat_resp.as_bytes())
+                .expect("write chat");
+            String::from_utf8_lossy(&chat_req).into_owned()
+        });
+
+        let client = ReqwestTranslationHttpClient::new();
+        let health = client
+            .get(
+                &format!("http://127.0.0.1:{port}/health"),
+                "token-abc",
+                Duration::from_secs(5),
+            )
+            .expect("health get");
+        assert_eq!(health.status, 200);
+
+        let chat = client
+            .post_json(
+                &format!("http://127.0.0.1:{port}/v1/chat/completions"),
+                "token-abc",
+                r#"{"stream":false}"#,
+                Duration::from_secs(5),
+            )
+            .expect("post after closed health socket");
+        assert_eq!(chat.status, 200);
+        assert_eq!(
+            extract_plamo_chat_response(&chat.body).expect("extract"),
+            "Translated text"
+        );
+
+        let raw_chat = server.join().expect("server thread");
+        let lower = raw_chat.to_ascii_lowercase();
+        assert!(lower.contains("connection: close"));
+        assert!(lower.contains("authorization: bearer token-abc"));
+    }
+
+    #[test]
+    fn translate_failure_includes_exit_status_or_stderr_and_redacts_api_key() {
+        let fx = fixture(0);
+        let mut engine = engine_for(&fx, 3);
+        engine
+            .load_model(&fx.model_path, Some(&fx.server_path))
+            .expect("load");
+        let api_key = fx.launcher.specs()[0].api_key.clone();
+
+        // Subcase A: HTTP transport failure while process is alive -> keeps error + stderr (redacted), no double prefix.
+        *fx.http.post_error.lock().unwrap() =
+            Some("llama-server request failed: transport error (simulated reset)".to_string());
+        fx.launcher.process(0).lock().unwrap().stderr = format!("CUDA OOM key={api_key}");
+        let err_alive = engine
+            .translate(&request())
+            .expect_err("transport error while alive");
+        let msg_alive = err_alive.to_string();
+        assert!(msg_alive.contains("transport error (simulated reset)"));
+        assert!(msg_alive.contains("CUDA OOM"));
+        assert!(msg_alive.contains(REDACTED));
+        assert!(!msg_alive.contains(&api_key));
+        assert!(!msg_alive.contains("inference error: inference error:"));
+
+        // Subcase B: process exits during HTTP POST -> reports exit status + stderr (redacted).
+        {
+            let state = fx.launcher.process(0);
+            state.lock().unwrap().stderr = format!("fatal error {api_key}");
+            *fx.http.post_exit_target.lock().unwrap() =
+                Some((Arc::clone(&state), "exit code: 1".to_string()));
+        }
+        let err_exited = engine
+            .translate(&request())
+            .expect_err("transport error after exit");
+        let msg_exited = err_exited.to_string();
+        assert!(msg_exited.contains("exited during translation (exit code: 1)"));
+        assert!(msg_exited.contains("fatal error"));
+        assert!(msg_exited.contains(REDACTED));
+        assert!(!msg_exited.contains(&api_key));
+
+        // Subcase C: HTTP non-200 status -> includes stderr summary (redacted).
+        *fx.http.post_error.lock().unwrap() = None;
+        *fx.http.chat_status.lock().unwrap() = 500;
+        {
+            let state = fx.launcher.process(0);
+            let mut guard = state.lock().unwrap();
+            guard.exited = None;
+            guard.stderr = format!("server error {api_key}");
+        }
+        let err_500 = engine.translate(&request()).expect_err("500");
+        let msg_500 = err_500.to_string();
+        assert!(msg_500.contains("HTTP status 500"));
+        assert!(msg_500.contains("server error"));
+        assert!(msg_500.contains(REDACTED));
+        assert!(!msg_500.contains(&api_key));
     }
 
     #[test]
