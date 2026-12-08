@@ -750,14 +750,51 @@ mod tests {
             "Ctrl+Backquote",
             "Ctrl+ArrowUp",
             "Numpad0",
-            "Ctrl",
-            "RightCtrl",
-            "Alt",
-            "Shift",
         ] {
             parse_hotkey_binding(spec).unwrap_or_else(|err| {
                 panic!("expected '{spec}' to parse as a valid hotkey: {err}");
             });
+        }
+    }
+
+    /// Single-modifier specs the UI recorder produces (either side, or a side chosen
+    /// by the key pressed). They are a Windows-only feature (low-level keyboard hook).
+    const UI_RECORDER_MODIFIER_ONLY_SPECS: [&str; 9] = [
+        "Ctrl",
+        "LeftCtrl",
+        "RightCtrl",
+        "Alt",
+        "LeftAlt",
+        "RightAlt",
+        "Shift",
+        "LeftShift",
+        "RightShift",
+    ];
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn ui_recorder_modifier_only_specs_parse_on_windows() {
+        for spec in UI_RECORDER_MODIFIER_ONLY_SPECS {
+            match parse_hotkey_binding(spec) {
+                Ok(crate::infra::os_adapter::ParsedHotkey::ModifierOnly(_)) => {}
+                other => {
+                    panic!("expected '{spec}' to parse as a modifier-only hotkey, got {other:?}")
+                }
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn ui_recorder_modifier_only_specs_are_rejected_off_windows() {
+        for spec in UI_RECORDER_MODIFIER_ONLY_SPECS {
+            match parse_hotkey_binding(spec) {
+                Err(ju_core::shared::error::JuError::ValidationError(msg)) => assert!(
+                    msg.contains("modifier-only"),
+                    "unexpected message for '{spec}': {msg}"
+                ),
+                other => panic!("expected '{spec}' to be rejected off Windows, got {other:?}"),
+            }
         }
     }
 }
