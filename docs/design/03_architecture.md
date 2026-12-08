@@ -7,7 +7,8 @@
 * **プリセット**: `rust-cli`
 * **言語 / ランタイム**: Rust 2021 Edition（rustc 1.82+）、Windows 11 / macOS 対応シングルバイナリ常駐
 * **フレームワーク / UI**: Tauri v2 + Vanilla HTML/CSS/JS + `tray-icon`（Node.js ビルド依存なし）
-* **推論エンジン**: `whisper-rs`（whisper.cpp バインディング。GGUF 読み込み、Windows CUDA / macOS Metal / CPU 自動切替。任意 Cargo feature `real-whisper`〔既定オフ、サブ feature に `cuda` / `metal`〕とし、既定ビルド・テストは `cmake`/`libclang`/実モデルなしで完走する）
+* **推論エンジン（文字起こし）**: `whisper-rs`（whisper.cpp バインディング。Windows CUDA / macOS Metal / CPU 自動切替。任意 Cargo feature `real-whisper`〔既定オフ、サブ feature に `cuda` / `metal`〕とし、既定ビルド・テストは `cmake`/`libclang`/実モデルなしで完走する）
+* **翻訳エンジン（テキスト翻訳）**: `pfnet/plamo-3-translate-0.8b`（GGUF 版 `pfnet/plamo-3-translate-0.8b-GGUF`）。`ju` が裏でローカル `llama-server` 子プロセスを自動起動・管理し、OpenAI 互換 Chat API（`chat_template_kwargs.target_lang`）経由で翻訳する。トレイト抽象化（`TranslationEngine` / `MockTranslationEngine`）により既定 `cargo test` は実バイナリ・実モデルなしで完走する。
 * **音声キャプチャ・音響解析**: `cpal` + `rubato`（16kHz / モノラル / f32 PCM 変換、無音・短時間ガード、音量・感情特徴量抽出）
 * **OS 連携（ホットキー / 入力）**: `global-hotkey` + `enigo` + OS ネイティブ API（Windows: `windows` crate、macOS: `objc2` / CoreGraphics）
 * **外部出力・API 連携**: `reqwest`（`rustls-tls`）+ `tokio`（ローカル HTTP エンドポイントへの非同期 JSON POST）
@@ -30,6 +31,7 @@ crates/ju-core/                  # 【2層目 Core】純粋ロジック専用ク
         ├── config/              # AppConfig / ModeBehavior モデル、バリデーション、URL/パス形式検証
         ├── glossary/            # voice-glossary.yaml パース、app_modes 解決、alias_modes 辞書置換
         ├── pipeline/            # フィラー語除外、末尾句点/トリム、日英同時出力テンプレート整形
+        ├── translation/         # TranslationRequest、PLaMo 3 Translate Chat API リクエスト/レスポンス純粋処理
         ├── audio/               # AudioMetadata 算出（RMS/dB・正規化音量・感情ラベル推定・無音判定）
         └── routing/             # WSL ターミナル判定・ペーストショートカット解決・EndpointPayload 生成
 
@@ -46,10 +48,11 @@ src-tauri/src/                   # 【本体クレート】
     ├── storage.rs               # canonicalize パス境界検証、config.json / history.json アトミック保存
     ├── glossary_watcher.rs      # notify による voice-glossary.yaml 監視ホットリロード
     ├── audio_capture.rs         # cpal + rubato 16kHz モノラル録音アダプタ（トレイト抽象化）
-    ├── whisper_engine.rs        # whisper-rs GGUF 常駐推論ワーカー（CUDA/Metal/CPU、トレイト抽象化）
+    ├── whisper_engine.rs        # whisper-rs 常駐推論ワーカー（CUDA/Metal/CPU、トレイト抽象化）
+    ├── translation_engine.rs    # PLaMo 3 Translate（llama-server 子プロセス自動管理、トレイト抽象化）
     ├── os_adapter.rs            # Windows/macOS フォアグラウンド取得・WSL判定・クリップボード遅延復元・ホットキー
     ├── http_client.rs           # reqwest 非同期 JSON POST クライアント（トレイト抽象化）
-    └── orchestrator.rs          # 録音 → 推論 → Core 後処理 → 出力 → 履歴保存の調停（Clock/Timer DI 対応）
+    └── orchestrator.rs          # 録音 → 推論 → Core 後処理 → 翻訳 → 出力 → 履歴保存の調停（Clock/Timer DI 対応）
 
 ui/                              # 【1層目 Presentation UI】Vanilla HTML/CSS/JS（ビルド不要）
 ├── index.html                   # 設定画面（マイク/GGUF/ホットキー/モード別設定/履歴20件/診断ログ）
@@ -100,7 +103,8 @@ ju/
 
 * **ファイル操作境界**:
   * 設定・履歴ファイルはアプリデータディレクトリ配下に限定し、`config.json` / `history.json` の未作成時を含め親ディレクトリを `canonicalize` して境界外への書き込み・シンボリックリンク脱出を拒否する。保存対象ファイルが既存の場合は `symlink_metadata` でシンボリックリンク自体への上書きも拒否する。
-  * ユーザーが指定するモデルファイル（`.gguf`）および辞書ファイル（`voice-glossary.yaml`）は、NUL バイト・`..` セグメントの拒否および `canonicalize`・`symlink_metadata`・`is_file()` 検証を行った上で読み取り専用として開く。
+  * ユーザーが指定するモデルファイル（Whisper モデル / PLaMo 翻訳 GGUF）、`llama-server` バイナリ、および辞書ファイル（`voice-glossary.yaml`）は、NUL バイト・`..` セグメントの拒否および `canonicalize`・`symlink_metadata`・`is_file()` 検証を行った上で読み取り専用として扱う（翻訳モデルは先頭 4 バイト `b"GGUF"` も検証）。
+  * `LlamaServerTranslationEngine` は `std::process::Command::args` で引数を直接渡して起動し（シェル非経由）、待受ホストを `--host 127.0.0.1` に固定する。また `unload_model` / `reload_model` / `Drop` 時に子プロセスを確実に `kill()` + `wait()` して孤児プロセスを残さない。
 * **ネットワーク・UI セキュリティ境界**:
   * 外部クラウド音声認識 API への送信機能は持たない。
   * HTTP エンドポイント出力先は `url` クレートで検証し、userinfo なし・`http`/`https` のみ、かつ既定ではループバック（`localhost` / `IpAddr::is_loopback()`：`127.0.0.1` / `[::1]` 等）のみ許可する。外部ホストへの送信は `allow_external_endpoints == true` の明示設定時のみ許可する。HTTP クライアントは `reqwest::redirect::Policy::none()` でリダイレクトを無効化し SSRF 迂回を防止する。
@@ -132,4 +136,5 @@ ju/
 * `2026-12-07`: **`real-whisper` feature の既定オフ化と `tauri` 導入の Phase 4 遅延** — `whisper-rs`（`cmake`/`libclang`/CUDA SDK 必須）と `tauri`（数十クレートのコンパイル）を Phase 1〜3 の必須ビルド対象に含めるとステップ制限時間（30m）や非 GPU 環境での検証を阻害するため、`whisper-rs` は任意 feature `real-whisper`（既定オフ、サブ feature `cuda` / `metal`）として分離し、`src-tauri` への `tauri` v2 導入は Phase 4 まで遅延させる判断とした。
 * `2026-12-07`: **Phase 2 Infra 設計判断（feature 構成・`cpal` スレッド分離・デバウンス DI）** — `src-tauri/Cargo.toml` に `real-whisper`（`dep:whisper-rs`）および `cuda` / `metal` サブ feature を定義し、既定 `cargo test` が外部モデルやネイティブ依存なしで完走するようにした。また `cpal::Stream` が Windows/macOS で `!Send` であるため `CpalAudioCapture` 内部で専用ワーカーを分離して `Send + Sync` を保ち、`GlossaryWatcher` は親ディレクトリ監視＋差し替え可能 `DebounceScheduler` でエディタのアトミック保存検知と実時間待機なしテストを両立した。
 * `2026-12-07`: **Phase 3 Infra 設計判断（`DelayScheduler` DI・`Policy::none()`・非同期 HTTP ディスパッチ）** — クリップボード遅延復元を `DelayScheduler` トレイト（本番用 `ThreadDelayScheduler` / `TokioDelayScheduler`、テスト用 `ManualDelayScheduler`）で抽象化し、実時間待機なしのテストを可能にした。`ReqwestEndpointClient` は `reqwest::redirect::Policy::none()` と送信直前の `validate_endpoint_url` により SSRF リダイレクト迂回を防止し、`Orchestrator` は HTTP POST を `tokio` タスクへ非同期オフロードしてペーストや `Idle` 状態復帰をブロックしない構成とした。
-* `2026-12-07`: **Phase 4 Presentation 設計判断（`AppController` 境界・メインスレッドホットキー登録・厳格 CSP）** — Tauri コマンドの実処理を `AppController`（`HotkeyReloader` / `GlossaryReloader` DI 対応）へ集約し、GUI イベントループなしでも Presentation 層から `Orchestrator` までの全結合シナリオをテスト可能にした。`GlobalHotkeyRegistrar` は `thread_local!` + `run_on_main_thread` でメインスレッド上に保持して Windows メッセージループ要件を満たし、UI は `withGlobalTauri: true` + `default-src 'self'` CSP + `textContent` のみで Node.js 依存と XSS リスクを排除した。
+* `2026-12-07`: **Phase 4 Presentation 設計判断（`AppController` 境界・メインスレッドホットキー登録・厳格 CSP）** — Tauri コマンドの実処理を `AppController`（`HotkeyReloader` / `GlossaryReloader` DI 対応）へ集約し、GUI イベントループなしでも Presentation 層から `Orchestrator`までの全結合シナリオをテスト可能にした。`GlobalHotkeyRegistrar` は `thread_local!` + `run_on_main_thread` でメインスレッド上に保持して Windows メッセージループ要件を満たし、UI は `withGlobalTauri: true` + `default-src 'self'` CSP + `textContent` のみで Node.js 依存と XSS リスクを排除した。
+* `2026-12-08`: **PLaMo 3 Translate の子プロセス `llama-server` 自動管理方式と `target_lang` パラメータ化** — `whisper-rs` と `llama-cpp-2` を同一バイナリに静的リンクすると共通 `ggml` シンボル衝突が起きる問題、および `pfnet/plamo-3-translate-0.8b` が独自 `plamo3` アーキテクチャ＋埋め込み Jinja テンプレート（PFML3）を用いる要件を踏まえ、ユーザー UX は「GGUF パス指定のみ」を保ちつつ、裏側で `ju` が `llama-server` 子プロセス（`127.0.0.1` 限定）を自動起動・ヘルスチェック・`Drop` 終了管理する構成とした。また将来の韓国語・中国語等への拡張を見据え、`target_lang`（既定 `"en"`）をデータ構造・リクエスト生成の第一級パラメータとして設計した。

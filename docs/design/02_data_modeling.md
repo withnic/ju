@@ -8,7 +8,8 @@
 | :---- | :---- |
 | **アクティブアプリ（`active_app`）** | 録音開始時または出力時にフォアグラウンドにあるウィンドウの実行ファイル名 / アプリ名（例: `WindowsTerminal.exe`, `Code.exe`, `Terminal`）。 |
 | **アプリグループ / モード（`mode_name`）** | `voice-glossary.yaml` の `app_modes`（互換キー `hex_modes`）で定義される、プロセス名リストから解決される論理モード名（例: `"プログラミング"`）。複数一致時は定義順・最長一致など決定的な順序（ソート済みキー順）で解決する。 |
-| **モード挙動（`ModeBehavior`）** | モード単位の動作上書き設定（`initial_prompt`, `language_output`, `bilingual_template`, `remove_fillers`, `strip_trailing_period`, `paste_shortcut_override`, `output_destination`, `endpoint_url`, `disabled`）。`disabled == true` のモードでは推論・後処理・出力・履歴保存をすべてスキップし、即座に `Idle` へ戻る。アクティブアプリが `app_modes` のいずれにも一致しない場合は既定挙動（`JapaneseOnly`, `bilingual_template: "{ja}\n{en}"`, `remove_fillers: true`, `strip_trailing_period: false`, `paste_shortcut_override: None`, `output_destination: config.default_output_destination`, `endpoint_url: config.default_endpoint_url`, `disabled: false`）を使用する。 |
+| **モード挙動（`ModeBehavior`）** | モード単位の動作上書き設定（`initial_prompt`, `language_output`, `translation_target_lang`, `bilingual_template`, `remove_fillers`, `strip_trailing_period`, `paste_shortcut_override`, `output_destination`, `endpoint_url`, `disabled`）。`disabled == true` のモードでは推論・後処理・出力・履歴保存をすべてスキップし、即座に `Idle` へ戻る。アクティブアプリが `app_modes` のいずれにも一致しない場合は既定挙動（`language_output: config.default_language_output`, `translation_target_lang: None`〔`config.translation_target_lang` を継承〕, `bilingual_template: "{ja}\n{en}"`, `remove_fillers: true`, `strip_trailing_period: false`, `paste_shortcut_override: None`, `output_destination: config.default_output_destination`, `endpoint_url: config.default_endpoint_url`, `disabled: false`）を使用する。 |
+| **翻訳エンジン（PLaMo 3 Translate）** | `pfnet/plamo-3-translate-0.8b` GGUF を `ju` が裏で自動起動・管理するローカル `llama-server`（`127.0.0.1` 限定）で実行するテキスト翻訳エンジン。フィラー除去・辞書置換後の日本語テキストを入力とし、`target_lang`（既定 `"en"`、将来の多言語拡張対応）へ翻訳する。翻訳必須モードで未ロードまたは推論失敗時は `Error` 状態へ遷移し、出力（日本語誤爆）と履歴保存を停止する。 |
 | **フィラー語除外** | `AppConfig.filler_words` に含まれる語（「あ」「あー」「え」「えー」「う」「うーん」「えーと」「あのー」等）について、単独発話、文頭、および句読点・空白で区切られた文中のフィラー語を除外する。 |
 | **Toranomaki 辞書置換（`VoiceGlossary`）** | `voice-glossary.yaml` の `terms` に基づき、文字列中の `aliases` を `term` へ置換する。**適用条件**: (1) `alias` が `alias_modes` に記載されている場合、値が `"global"` なら全モードで適用し、`Modes(vec)` なら解決済み `matched_mode` が含まれる場合のみ適用する（`[]` は不適用）。(2) `alias` が `alias_modes` に未記載の場合、`context_only == false` なら全モードで適用し、`context_only == true` なら機械置換を行わない（ヒント用途のみ）。置換は「単一パス最長一致（長い alias を優先し、置換済み区間を再走査しない）」で行い、部分一致による二重置換を防ぐ。 |
 | **音響メタデータ（`AudioMetadata`）** | 録音波形（16kHz / モノラル / f32 PCM）から算出する発話メタデータ。`duration_ms`、平均/基準 `rms_db`、`normalized_volume`（`0.0〜1.0`）、推定感情ラベル `estimated_emotion`（`"neutral" \| "joy" \| "anger" \| "sadness" \| "excitement"`）を保持する。 |
@@ -65,16 +66,28 @@ pub struct EndpointPayload {
     pub timestamp: String,
     pub active_app: String,
     pub mode_name: Option<String>,
+    #[serde(default)]
+    pub source_text: String,
     pub text: String,
     pub translated_text: Option<String>,
+    #[serde(default)]
+    pub target_lang: Option<String>,
     pub audio: AudioMetadata,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
+pub struct TranslationRequest {
+    pub source_text: String,
+    pub target_lang: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
+#[serde(default)]
 pub struct ModeBehavior {
     pub mode_name: String,
     pub initial_prompt: Option<String>,
     pub language_output: LanguageOutputMode,
+    pub translation_target_lang: Option<String>,
     pub bilingual_template: String, // 例: "{ja}\n{en}"
     pub remove_fillers: bool,
     pub strip_trailing_period: bool,
@@ -88,6 +101,8 @@ pub struct ModeBehavior {
 #[serde(default)]
 pub struct AppConfig {
     pub model_path: String,
+    pub translation_model_path: String,
+    pub llama_server_path: Option<String>,
     pub glossary_path: String,
     pub input_device_name: Option<String>,
     pub hotkey: String,
@@ -96,6 +111,8 @@ pub struct AppConfig {
     pub min_duration_ms: u64,
     pub silence_rms_threshold: f32,
     pub filler_words: Vec<String>,
+    pub default_language_output: LanguageOutputMode, // 既定 JapaneseOnly
+    pub translation_target_lang: String,             // 既定 "en"
     pub default_output_destination: OutputDestination, // 既定 ActiveWindowPaste
     pub default_endpoint_url: Option<String>,
     pub allow_external_endpoints: bool,
@@ -159,7 +176,8 @@ pub struct TranscriptionRecord {
 ## 3. バリデーション・セキュリティ制約
 
 * **許可される入力形式**:
-  * `model_path` / `glossary_path`: `ju-core` では NUL バイトおよび `..` コンポーネントを含まないことを字句検証し、Infra 層（`storage.rs`）ではベースディレクトリ配下または明示指定された実在パスに対して `canonicalize`・`symlink_metadata`・`is_file()` 検証を行う（拡張子 `.gguf` / `.yaml`・`.yml` 推奨）。
+  * `model_path` / `glossary_path` / `translation_model_path` / `llama_server_path`: `ju-core` では NUL バイトおよび `..` コンポーネントを含まないことを字句検証し、Infra 層では実在パスに対して `canonicalize`・`symlink_metadata`・`is_file()` 検証を行う（`translation_model_path` は GGUF マジックバイト `b"GGUF"` も確認）。
+  * `translation_target_lang`: 空白トリム後に非空、長さ `2..=16`、ASCII 英数字・`-`・`_` のみ許可する（`ModeBehavior.translation_target_lang` 指定時も同様）。
   * `endpoint_url` / `default_endpoint_url`: `url` クレートでパースし、`http` または `https` スキームのみ許可、userinfo（`user:pass@`）を拒否する。既定（`allow_external_endpoints == false`）ではホストが `localhost` または `IpAddr::is_loopback()`（`127.0.0.1`, `[::1]` 等）のみ許可する。外部ホストへの送信は `allow_external_endpoints == true` の明示設定時のみ許可する。`default_endpoint_url` と各 `ModeBehavior.endpoint_url` の双方を検証し、HTTP クライアント側ではリダイレクト無効（`Policy::none()`）とする。
   * 数値パラメータ: `min_duration_ms` は `50..=10_000`、`silence_rms_threshold` は `0.0..=1.0`（有限数 `is_finite()`）、`clipboard_restore_delay_ms` は `0..=5_000`。
   * `mode_behaviors`: 各要素の `mode_name` は空白トリム後に非空であり、`mode_behaviors` 内で重複しないこと。
@@ -179,7 +197,7 @@ pub struct TranscriptionRecord {
 | `Idle` | ホットキー押下（`Hold` 押下 / `Toggle` 1回目押下） | 録音開始、フォアグラウンド `active_app` を取得、`Recording` へ遷移（50ms 以内）。 |
 | `Recording` | 経過秒数を定期更新 / ホットキー解放（`Hold`）または再押下（`Toggle`） | 録音停止し、PCM バッファと `AudioMetadata` を生成。 |
 | `Recording` → `Idle` | `duration_ms < min_duration_ms` または `rms < silence_rms_threshold`、あるいは解決済みモードが `disabled == true` の場合 | 無音・短時間誤爆・無効モードとして推論・後処理・出力・履歴保存をすべてスキップし、`Idle` へ戻る。 |
-| `Transcribing` | 有効発話あり | GGUF モデルで文字起こし（必要時英語翻訳も）を実行し、Core 後処理パイプラインを適用。 |
+| `Transcribing` | 有効発話あり | Whisper モデルで日本語文字起こしを実行し、Core でフィラー除去・辞書置換・末尾句点除去を行う。英語翻訳または日英同時出力が有効な場合は PLaMo 3 Translate（`llama-server`）で翻訳を実行する（翻訳失敗・未ロード時は `Error` へ遷移し出力を停止）。 |
 | `Outputting` | 後処理後テキストが非空 & 対象モードが `disabled == false` | `ActiveWindowPaste` / `HttpEndpoint` / `Both` に応じてペースト（+遅延クリップボード復元）および非同期 HTTP POST を実行し、履歴（最大 20 件）を更新して `Idle` へ戻る。 |
 | `Error` | モデル未ロード・録音失敗・権限不足・不正設定等 | 状態バッジにエラー種別を表示し、診断ログへ記録。設定修正や再読込操作で `Idle` へ復帰。 |
 
