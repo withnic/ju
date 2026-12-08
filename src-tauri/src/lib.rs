@@ -22,8 +22,9 @@ use crate::infra::glossary_watcher::{
 use crate::infra::http_client::ReqwestEndpointClient;
 use crate::infra::orchestrator::{AppState, Orchestrator};
 use crate::infra::os_adapter::{
-    from_global_hotkey_state, parse_hotkey_binding, GlobalHotkeyRegistrar, NativeOsAdapter,
-    TokioDelayScheduler,
+    focus_existing_window, from_global_hotkey_state, parse_hotkey_binding, GlobalHotkeyRegistrar,
+    NativeOsAdapter, SingleInstanceGuard, SingleInstanceOutcome, TokioDelayScheduler,
+    SINGLE_INSTANCE_MUTEX_NAME,
 };
 use crate::infra::storage::{validate_existing_file_path, AppStorage};
 use crate::infra::translation_engine::LlamaServerTranslationEngine;
@@ -199,6 +200,14 @@ pub fn detect_default_toranomaki_glossary_path(home_dirs: &[String]) -> Option<S
 
 /// Starts the Tauri v2 desktop application with system tray, status badge, and settings UI.
 pub fn run() -> JuResult<()> {
+    let _single_instance = match SingleInstanceGuard::acquire(SINGLE_INSTANCE_MUTEX_NAME)? {
+        SingleInstanceOutcome::Acquired(guard) => guard,
+        SingleInstanceOutcome::AlreadyRunning => {
+            focus_existing_window("ju Settings");
+            return Ok(());
+        }
+    };
+
     let builder = tauri::Builder::default()
         .setup(|app| {
             let data_dir = app.path().app_data_dir()?;

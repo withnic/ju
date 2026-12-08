@@ -996,6 +996,100 @@ impl GlobalHotkeyRegistrar {
     }
 }
 
+/// Named OS mutex preventing duplicate `ju` instances on the same desktop session.
+pub const SINGLE_INSTANCE_MUTEX_NAME: &str = "Local\\dev.ju.app.single_instance";
+
+/// RAII guard holding the OS single-instance lock until process exit.
+#[derive(Debug)]
+pub struct SingleInstanceGuard {
+    #[cfg(target_os = "windows")]
+    handle: windows::Win32::Foundation::HANDLE,
+}
+
+/// Outcome of attempting to acquire the single-instance guard.
+#[derive(Debug)]
+pub enum SingleInstanceOutcome {
+    Acquired(SingleInstanceGuard),
+    AlreadyRunning,
+}
+
+impl SingleInstanceGuard {
+    /// Acquires a named single-instance lock (`Local\...` on Windows).
+    pub fn acquire(name: &str) -> JuResult<SingleInstanceOutcome> {
+        #[cfg(target_os = "windows")]
+        {
+            use windows::core::PCWSTR;
+            use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
+            use windows::Win32::System::Threading::CreateMutexW;
+
+            let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+            // SAFETY: `wide` is a NUL-terminated UTF-16 string and `CreateMutexW` returns an owned handle.
+            let handle =
+                unsafe { CreateMutexW(None, false, PCWSTR(wide.as_ptr())) }.map_err(|err| {
+                    JuError::OutputError(format!("failed to create single-instance mutex: {err}"))
+                })?;
+
+            // SAFETY: Reads thread-local Win32 last-error code set by `CreateMutexW`.
+            let last_err = unsafe { GetLastError() };
+            if last_err == ERROR_ALREADY_EXISTS {
+                // SAFETY: `handle` is a valid handle returned by `CreateMutexW`.
+                unsafe {
+                    let _ = CloseHandle(handle);
+                }
+                return Ok(SingleInstanceOutcome::AlreadyRunning);
+            }
+
+            Ok(SingleInstanceOutcome::Acquired(Self { handle }))
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = name;
+            Ok(SingleInstanceOutcome::Acquired(Self {}))
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        // SAFETY: Releases the mutex handle acquired in `SingleInstanceGuard::acquire`.
+        unsafe {
+            let _ = windows::Win32::Foundation::CloseHandle(self.handle);
+        }
+    }
+}
+
+/// Brings an existing window matching `title` to the foreground when a second instance launches.
+pub fn focus_existing_window(title: &str) {
+    #[cfg(target_os = "windows")]
+    {
+        use windows::core::PCWSTR;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            FindWindowW, IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
+        };
+
+        let wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+        // SAFETY: `wide` is NUL-terminated UTF-16; returned HWND is checked before use.
+        unsafe {
+            if let Ok(hwnd) = FindWindowW(PCWSTR::null(), PCWSTR(wide.as_ptr())) {
+                if !hwnd.is_invalid() {
+                    let cmd = if IsIconic(hwnd).as_bool() {
+                        SW_RESTORE
+                    } else {
+                        SW_SHOW
+                    };
+                    let _ = ShowWindow(hwnd, cmd);
+                    let _ = SetForegroundWindow(hwnd);
+                }
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = title;
+    }
+}
+
 impl Drop for GlobalHotkeyRegistrar {
     fn drop(&mut self) {
         let _ = self.unregister();
@@ -1197,5 +1291,34 @@ mod tests {
         ));
         assert!(parse_hotkey_binding("").is_err());
         assert!(parse_hotkey_binding("NotARealKey").is_err());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn single_instance_guard_blocks_duplicate_until_dropped() {
+        use super::{SingleInstanceGuard, SingleInstanceOutcome};
+
+        let unique = format!(
+            "Local\\dev.ju.app.test.single_instance.{}",
+            std::process::id()
+        );
+        let first = match SingleInstanceGuard::acquire(&unique).expect("first acquire") {
+            SingleInstanceOutcome::Acquired(guard) => guard,
+            SingleInstanceOutcome::AlreadyRunning => {
+                panic!("first acquire should not report AlreadyRunning")
+            }
+        };
+
+        assert!(matches!(
+            SingleInstanceGuard::acquire(&unique).expect("second acquire"),
+            SingleInstanceOutcome::AlreadyRunning
+        ));
+
+        drop(first);
+
+        assert!(matches!(
+            SingleInstanceGuard::acquire(&unique).expect("third acquire after drop"),
+            SingleInstanceOutcome::Acquired(_)
+        ));
     }
 }
