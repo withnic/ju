@@ -261,22 +261,22 @@ try {
             }
         }
         elseif ($null -ne $NpxCmd) {
-            $npxArgs = @("--yes", "@tauri-apps/cli@2", "build", "--bundles", "nsis")
+            $npxArgs = @("--yes", "@tauri-apps/cli@2.13.0", "build", "--bundles", "nsis")
             if ($EffectiveFeatures -ne "") {
                 $npxArgs += @("--features", $EffectiveFeatures)
             }
             Write-Host ("Running: npx {0}" -f ($npxArgs -join " "))
             & npx @npxArgs
             if ($LASTEXITCODE -ne 0) {
-                throw ("npx @tauri-apps/cli@2 build failed with exit code {0}" -f $LASTEXITCODE)
+                throw ("npx @tauri-apps/cli@2.13.0 build failed with exit code {0}" -f $LASTEXITCODE)
             }
         }
         else {
             Write-Host ""
             Write-Host "ERROR: Neither 'cargo-tauri' nor 'npx' was found in PATH."
             Write-Host "Install one of the following and try again:"
-            Write-Host "  1) cargo install tauri-cli --version ^2"
-            Write-Host "  2) Node.js (provides npx for @tauri-apps/cli@2)"
+            Write-Host "  1) cargo install tauri-cli --version =2.13.0 --locked"
+            Write-Host "  2) Node.js (provides npx for @tauri-apps/cli@2.13.0)"
             throw "Missing Tauri CLI."
         }
 

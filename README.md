@@ -32,7 +32,7 @@ UI・アイコンをすべて内蔵した **インストール不要の単体 `.
 スタートメニュー登録やアンインストーラー付きの **Windows NSIS インストーラー（`.exe`）** を作成します。
 
 1. `build-windows-installer.bat` をダブルクリックします。
-   - 環境内の `cargo-tauri` または `npx @tauri-apps/cli@2` を自動検出して NSIS インストーラーを生成します。
+   - 環境内の `cargo-tauri` または `npx @tauri-apps/cli@2.13.0` を自動検出して NSIS インストーラーを生成します。
 2. ビルド完了後、`dist\ju_0.1.0_x64-setup.exe`（環境・バージョンに応じたセットアップ `.exe`）が生成されます。
 3. 生成されたインストーラーをダブルクリックしてインストールします。
 
@@ -97,7 +97,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-windows.ps1 -T
   - Windows 11（64-bit / WebView2 ランタイム標準搭載）または macOS
 - **ソースからビルドする場合**:
   - Rust ツールチェイン（`rustc` 1.82+ / `cargo`）
-  - インストーラー作成時: `cargo-tauri`（`cargo install tauri-cli --version "^2"`）または Node.js（`npx @tauri-apps/cli@2`）
+  - インストーラー作成時: `cargo-tauri`（`cargo install tauri-cli --version =2.13.0 --locked`）または Node.js（`npx @tauri-apps/cli@2.13.0`）
   - `real-whisper` / `cuda` 有効時: CMake、LLVM/libclang（`LIBCLANG_PATH`）、Visual Studio Build Tools（`cl.exe`）、および（`cuda` の場合）NVIDIA CUDA Toolkit
 
 ---
@@ -110,3 +110,26 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 cargo build --release
 ```
+
+---
+
+## リリース
+
+`main` で `release.ps1` を実行すると、バージョンを上げてコミットし、タグ `v<バージョン>` を打って push します。上げるバージョンは `Cargo.toml` の `[workspace.package]`、`src-tauri/tauri.conf.json`、`Cargo.lock` です。タグの push で GitHub Actions の Release ワークフロー（`.github/workflows/release.yml`）が動き、Windows と macOS のパッケージを GitHub Release の下書きに添付します。中身を確かめてから、GitHub 上で下書きを公開してください。
+
+```powershell
+pwsh ./release.ps1 patch        # 0.1.0 -> 0.1.1（minor / major も可）
+pwsh ./release.ps1 bump patch   # ブランチ上でバージョンを上げるコミットだけ作る（PR 用）
+pwsh ./release.ps1 tag          # PR をマージしたあと、main でタグだけ打って push
+```
+
+| 成果物 | 内容 |
+| :--- | :--- |
+| `ju_<ver>_x64-setup.exe` | Windows NSIS インストーラー（`real-whisper`、CPU 推論） |
+| `ju_<ver>_x64-portable.exe` | Windows 単体バイナリ（`real-whisper`、CPU 推論） |
+| `ju_<ver>_aarch64.dmg` | macOS（Apple Silicon、`metal`） |
+
+- **試し実行**: GitHub の Actions → Release → Run workflow で、タグを空のまま実行すると、選んだブランチをビルドして成果物を Actions の Artifacts に 7 日間残します。タグとリリースは作りません。実行できるのは、このリポジトリに書き込み権限がある人だけです。
+- **バージョン固定**: Actions はコミット SHA で、Rust は `1.100.1` で、Tauri CLI は `2.13.0`（`cargo install --locked`）で固定しています。上げるときは `.github/workflows/release.yml` の `RUST_TOOLCHAIN` / `TAURI_CLI_VERSION` と `uses:` の SHA を書き換えてください。
+- CI のランナーには CUDA Toolkit がないため、Windows 版は CPU 推論でビルドされます。CUDA 版が必要なときはローカルでビルドしてください。
+- どちらも署名していません。Windows では SmartScreen の警告が出ます。macOS では Gatekeeper にブロックされるので、右クリック→「開く」で起動するか、`xattr -dr com.apple.quarantine /Applications/ju.app` を実行してください。

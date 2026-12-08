@@ -1,0 +1,162 @@
+name: Release
+
+# Builds the Windows and macOS packages when a v<version> tag is pushed
+# (pwsh ./release.ps1 patch|minor|major, or pwsh ./release.ps1 tag) and
+# attaches them to a draft GitHub Release. Publish the draft by hand.
+#
+# Run it by hand (Actions > Release > Run workflow) for a dry run: with no tag
+# it builds the chosen branch and keeps the packages as workflow artifacts,
+# without creating a tag or a release. Only people with write access to this
+# repository can run it.
+#
+# Every tool is pinned: actions to commit SHAs, Rust to an exact toolchain
+# (rustup checks it against signed SHA-256 manifests), and the Tauri CLI to an
+# exact crates.io version installed with --locked (crates.io versions cannot be
+# replaced, and Cargo checks every crate against the checksums in its lockfile).
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to release (e.g. v0.2.0). Leave empty for a dry run."
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  TAG: ${{ github.event_name == 'push' && github.ref_name || github.event.inputs.tag }}
+  DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.tag == '' }}
+  RUST_TOOLCHAIN: "1.100.1"
+  TAURI_CLI_VERSION: "2.13.0"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  create-release:
+    if: ${{ !(github.event_name == 'workflow_dispatch' && github.event.inputs.tag == '') }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.TAG }}
+          persist-credentials: false
+
+      - name: Check that the tag matches the app version
+        shell: bash
+        run: |
+          cargo_version=$(sed -n 's/^version = "\([0-9.]*\)"$/\1/p' Cargo.toml)
+          conf_version=$(sed -n 's/^  "version": "\([0-9.]*\)",$/\1/p' src-tauri/tauri.conf.json)
+          echo "tag=$TAG Cargo.toml=$cargo_version tauri.conf.json=$conf_version"
+          if [ "$TAG" != "v$cargo_version" ] || [ "$TAG" != "v$conf_version" ]; then
+            echo "::error::Tag $TAG does not match the app version (Cargo.toml $cargo_version, tauri.conf.json $conf_version)"
+            exit 1
+          fi
+
+      - name: Create the draft release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $TAG already exists; uploading into it."
+          else
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft --verify-tag --title "$TAG" --generate-notes
+          fi
+
+  build:
+    needs: create-release
+    # Runs after create-release, or on its own for a dry run (create-release skipped).
+    if: ${{ !cancelled() && (needs.create-release.result == 'success' || needs.create-release.result == 'skipped') }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: windows-x64
+            os: windows-latest
+          - name: macos-arm64
+            os: macos-latest
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.TAG || github.ref }}
+          persist-credentials: false
+
+      - name: Install the pinned Rust toolchain
+        shell: bash
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
+          rustc --version
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: release-${{ matrix.name }}-rust${{ env.RUST_TOOLCHAIN }}
+          cache-bin: "false"
+
+      - name: Install the pinned Tauri CLI
+        shell: bash
+        run: |
+          cargo install tauri-cli --version "=$TAURI_CLI_VERSION" --locked
+          cargo tauri --version
+
+      - name: Pick the version label
+        shell: bash
+        run: |
+          if [ "$DRY_RUN" = "true" ]; then
+            echo "VERSION_LABEL=dryrun-${GITHUB_SHA::7}" >> "$GITHUB_ENV"
+          else
+            echo "VERSION_LABEL=${TAG#v}" >> "$GITHUB_ENV"
+          fi
+
+      # Windows: CPU Whisper (real-whisper). The CUDA build needs the CUDA
+      # Toolkit, which the hosted runner does not have; build it locally.
+      # build-windows.ps1 uses the cargo-tauri installed above.
+      - name: Build the Windows installer and portable exe
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          ./scripts/build-windows.ps1 -Target installer -Features real-whisper
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./scripts/build-windows.ps1 -Target portable -Features real-whisper
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Force -Path upload | Out-Null
+          Copy-Item dist/*-setup.exe upload/
+          Copy-Item dist/ju.exe "upload/ju_$($env:VERSION_LABEL)_x64-portable.exe"
+          Get-ChildItem upload
+
+      - name: Build the macOS app (Metal)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          cargo tauri build --bundles app,dmg --features metal
+          mkdir -p upload
+          cp target/release/bundle/dmg/*.dmg upload/
+          ls -l upload
+
+      - name: Upload to the draft release
+        if: env.DRY_RUN != 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$TAG" upload/* --repo "$GITHUB_REPOSITORY" --clobber
+
+      - name: Keep the dry-run packages as workflow artifacts
+        if: env.DRY_RUN == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ju-${{ matrix.name }}-${{ env.VERSION_LABEL }}
+          path: upload/*
+          retention-days: 7
+          if-no-files-found: error
