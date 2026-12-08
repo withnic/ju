@@ -160,3 +160,56 @@ jobs:
           path: upload/*
           retention-days: 7
           if-no-files-found: error
+
+  # After both builds succeed: download the draft's packages again, check each
+  # against the SHA-256 digest GitHub recorded on upload, then attach
+  # SHA256SUMS.txt and add the hashes to the release notes. This must happen
+  # while the release is a draft: once published, an immutable release cannot
+  # take new files.
+  checksums:
+    needs: build
+    if: ${{ !(github.event_name == 'workflow_dispatch' && github.event.inputs.tag == '') }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download, check, and attach SHA256SUMS.txt
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # The tag endpoint does not return drafts, so find the release in the list.
+          gh api "repos/$GITHUB_REPOSITORY/releases" --paginate \
+            --jq ".[] | select(.tag_name == \"$TAG\")" > release.json
+          if [ ! -s release.json ]; then
+            echo "::error::Release $TAG not found"
+            exit 1
+          fi
+          mkdir assets
+          jq -r '.assets[] | select(.name != "SHA256SUMS.txt") | .name' release.json > names.txt
+          if [ ! -s names.txt ]; then
+            echo "::error::Release $TAG has no packages"
+            exit 1
+          fi
+          while read -r name; do
+            gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern "$name" --dir assets
+            actual=$(sha256sum "assets/$name" | cut -d' ' -f1)
+            recorded=$(jq -r --arg n "$name" '.assets[] | select(.name == $n) | .digest // ""' release.json)
+            if [ -z "$recorded" ]; then
+              echo "::warning::GitHub recorded no digest for $name; using the downloaded file's hash"
+            elif [ "$recorded" != "sha256:$actual" ]; then
+              echo "::error::$name: downloaded sha256:$actual, GitHub recorded $recorded"
+              exit 1
+            fi
+          done < names.txt
+          (cd assets && sha256sum -- * | sort -k2) > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          gh release upload "$TAG" SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" --clobber
+          {
+            jq -r '.body // ""' release.json
+            printf '\n\n## SHA-256\n\n```\n'
+            cat SHA256SUMS.txt
+            printf '```\n'
+          } > notes.md
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file notes.md

@@ -128,6 +128,7 @@ pwsh ./release.ps1 tag          # PR をマージしたあと、main でタグ�
 | `ju_<ver>_x64-setup.exe` | Windows NSIS インストーラー（`real-whisper`、CPU 推論） |
 | `ju_<ver>_x64-portable.exe` | Windows 単体バイナリ（`real-whisper`、CPU 推論） |
 | `ju_<ver>_aarch64.dmg` | macOS（Apple Silicon、`metal`） |
+| `SHA256SUMS.txt` | 上の 3 つの SHA-256（リリースノートの末尾にも載せる） |
 
 - **試し実行**: GitHub の Actions → Release → Run workflow で、タグを空のまま実行すると、選んだブランチをビルドして成果物を Actions の Artifacts に 7 日間残します。タグとリリースは作りません。実行できるのは、このリポジトリに書き込み権限がある人だけです。
 - **バージョン固定**: Actions はコミット SHA で、Rust は `1.100.1` で、Tauri CLI は `2.13.0`（`cargo install --locked`）で固定しています。上げるときは `.github/workflows/release.yml` の `RUST_TOOLCHAIN` / `TAURI_CLI_VERSION` と `uses:` の SHA を書き換えてください。
