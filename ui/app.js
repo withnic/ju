@@ -19,8 +19,16 @@
   ];
   const TAB_NAMES = ["input-audio", "models-translation", "glossary-output", "modes", "history", "diagnostics"];
 
+  const DRAGGED_BADGE_POSITION = "dragged";
+
   function normalizeBadgePosition(value) {
     return BADGE_POSITION_VALUES.indexOf(value) >= 0 ? value : DEFAULT_BADGE_POSITION;
+  }
+
+  function renderBadgePositionSelect(cfg) {
+    document.getElementById("badge-position-select").value = cfg.badge_drag_position
+      ? DRAGGED_BADGE_POSITION
+      : normalizeBadgePosition(cfg.badge_position);
   }
 
   function syncTranslationSectionVisibility() {
@@ -530,7 +538,7 @@
     renderDevices(state.devices, cfg.input_device_name || "");
 
     document.getElementById("startup-enabled").checked = Boolean(cfg.startup_enabled);
-    document.getElementById("badge-position-select").value = normalizeBadgePosition(cfg.badge_position);
+    renderBadgePositionSelect(cfg);
     document.getElementById("model-path").value = cfg.model_path || "";
     document.getElementById("translation-model-path").value = cfg.translation_model_path || "";
     document.getElementById("llama-server-path").value = cfg.llama_server_path || "";
@@ -595,7 +603,14 @@
 
     base.input_device_name = selectedDevice ? selectedDevice : null;
     base.startup_enabled = document.getElementById("startup-enabled").checked;
-    base.badge_position = normalizeBadgePosition(document.getElementById("badge-position-select").value);
+    const badgePositionValue = document.getElementById("badge-position-select").value;
+    if (badgePositionValue === DRAGGED_BADGE_POSITION) {
+      base.badge_position = normalizeBadgePosition(state.config ? state.config.badge_position : "");
+      base.badge_drag_position = state.config ? state.config.badge_drag_position : null;
+    } else {
+      base.badge_position = normalizeBadgePosition(badgePositionValue);
+      base.badge_drag_position = null;
+    }
     base.model_path = document.getElementById("model-path").value.trim();
     base.translation_model_path = document.getElementById("translation-model-path").value.trim();
     const llamaServerPath = document.getElementById("llama-server-path").value.trim();
@@ -1426,6 +1441,11 @@
 
     await tauri.event.listen("ju:status-changed", function (event) {
       renderStatus(event.payload);
+    });
+    await tauri.event.listen("ju:badge-moved", function (event) {
+      if (!state.config || !event.payload) return;
+      state.config.badge_drag_position = event.payload;
+      renderBadgePositionSelect(state.config);
     });
     await tauri.event.listen("ju:open-tab", function (event) {
       if (typeof event.payload === "string") {

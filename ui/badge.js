@@ -22,6 +22,9 @@
       badgeEl.classList.remove(cls);
     }
     badgeEl.classList.add("badge--" + kind);
+    // Must match BadgeSize::for_state in badge.rs, which resizes the window.
+    badgeEl.classList.toggle("badge--compact", kind === "idle");
+    badgeEl.classList.toggle("badge--narrow", kind === "recording");
     badgeEl.dataset.state = kind;
     labelEl.textContent = typeof vm.label === "string" ? vm.label : "待機";
 
@@ -35,9 +38,26 @@
 
     if (kind === "error" && typeof vm.detail === "string" && vm.detail.length > 0) {
       badgeEl.title = vm.detail;
+    } else if (kind === "idle" || kind === "recording") {
+      badgeEl.title = "ju: " + labelEl.textContent;
     } else {
       badgeEl.title = "";
     }
+  }
+
+  const PRIMARY_BUTTON = 0;
+
+  function wireDragging(tauri) {
+    if (!badgeEl || !tauri.window) {
+      return;
+    }
+    badgeEl.addEventListener("mousedown", function (event) {
+      if (event.button !== PRIMARY_BUTTON) {
+        return;
+      }
+      event.preventDefault();
+      tauri.window.getCurrentWindow().startDragging().catch(function () {});
+    });
   }
 
   async function init() {
@@ -45,6 +65,7 @@
     if (!tauri || !tauri.core || !tauri.event) {
       return;
     }
+    wireDragging(tauri);
 
     try {
       const status = await tauri.core.invoke("get_status");

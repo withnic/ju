@@ -1,0 +1,11 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "badge-window",
+  "description": "Lets the status badge be moved by dragging it with the mouse",
+  "windows": [
+    "badge"
+  ],
+  "permissions": [
+    "core:window:allow-start-dragging"
+  ]
+}

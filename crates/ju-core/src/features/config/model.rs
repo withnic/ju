@@ -53,6 +53,13 @@ pub enum BadgePosition {
     TopLeft,
 }
 
+/// Top-left corner of the status badge in physical screen pixels.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ScreenPoint {
+    pub x: i32,
+    pub y: i32,
+}
+
 /// Default translation target language.
 pub const DEFAULT_TRANSLATION_TARGET_LANG: &str = "en";
 
@@ -124,6 +131,8 @@ pub struct AppConfig {
     /// Where the status badge window is anchored on screen.
     #[serde(default)]
     pub badge_position: BadgePosition,
+    /// Where the user dropped the badge by dragging; overrides `badge_position` while set.
+    pub badge_drag_position: Option<ScreenPoint>,
 }
 
 impl Default for AppConfig {
@@ -165,6 +174,7 @@ impl Default for AppConfig {
             ],
             mode_behaviors: Vec::new(),
             badge_position: BadgePosition::BottomRight,
+            badge_drag_position: None,
         }
     }
 }

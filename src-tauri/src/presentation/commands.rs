@@ -1,8 +1,12 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use ju_core::features::config::model::{AppConfig, LanguageOutputMode, TranscriptionRecord};
-use ju_core::features::config::service::{validate_config, validate_path_lexical};
+use ju_core::features::config::model::{
+    AppConfig, LanguageOutputMode, ScreenPoint, TranscriptionRecord,
+};
+use ju_core::features::config::service::{
+    resolve_badge_drag_position, validate_config, validate_path_lexical,
+};
 use ju_core::features::glossary::model::VoiceGlossary;
 use ju_core::features::routing::model::TargetOs;
 use ju_core::shared::error::{JuError, JuResult};
@@ -135,6 +139,13 @@ impl AppController {
         self.orchestrator.config()
     }
 
+    /// Persists where the user dropped the status badge.
+    pub fn save_badge_drag_position(&self, point: ScreenPoint) -> JuResult<()> {
+        let mut updated = self.orchestrator.config();
+        updated.badge_drag_position = Some(point);
+        self.orchestrator.update_config(updated)
+    }
+
     /// Re-applies `startup_enabled` to the OS with the running exe path, fixing drift and moves.
     pub fn reconcile_startup_registration(&self) -> JuResult<()> {
         let enabled = self.orchestrator.config().startup_enabled;
@@ -157,6 +168,8 @@ impl AppController {
         parse_hotkey_binding(&new_config.hotkey)?;
 
         let prev = self.orchestrator.config();
+        new_config.badge_drag_position =
+            resolve_badge_drag_position(prev.badge_drag_position, new_config.badge_drag_position);
         let glossary_changed = new_config.glossary_path != prev.glossary_path;
         let pending_glossary = if glossary_changed && !new_config.glossary_path.trim().is_empty() {
             if let Some(reloader) = &self.glossary_reloader {
@@ -448,6 +461,7 @@ impl AppController {
             format!("glossary_modes: {}", glossary.app_modes.len()),
             format!("trigger_mode: {:?}", config.trigger_mode),
             format!("badge_position: {:?}", config.badge_position),
+            format!("badge_drag_position: {:?}", config.badge_drag_position),
             format!("default_output: {:?}", config.default_output_destination),
             format!(
                 "allow_external_endpoints: {}",
@@ -538,7 +552,7 @@ pub fn save_config(
     let saved = controller
         .save_config(config)
         .map_err(|err| map_cmd_err(err, controller.home_dirs()))?;
-    position_badge_window(&app, &saved.badge_position);
+    position_badge_window(&app, &saved);
     emit_status_events(&app, &controller);
     Ok(saved)
 }

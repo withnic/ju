@@ -122,6 +122,7 @@ pub struct AppConfig {
     pub trigger_mode: RecordingTriggerMode,
     pub startup_enabled: bool, // 既定 false（Windows スタートアップ登録同期用）
     pub badge_position: BadgePosition, // 既定 BottomRight（6 箇所配置対応）
+    pub badge_drag_position: Option<ScreenPoint>, // 既定 None。ドラッグで置いたバッジ左上の物理ピクセル座標（{ x: i32, y: i32 }）。Some の間は badge_position より優先し、どのモニタの作業領域にも入らなければ badge_position に戻す。設定画面で表示位置を選び直すと None
     pub min_duration_ms: u64,
     pub silence_rms_threshold: f32,
     pub filler_words: Vec<String>,

@@ -11,9 +11,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use global_hotkey::GlobalHotKeyEvent;
+use ju_core::features::config::model::ScreenPoint;
 use ju_core::features::glossary::model::VoiceGlossary;
 use ju_core::shared::error::{JuError, JuResult};
-use tauri::{AppHandle, Manager, RunEvent, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, WindowEvent};
 
 use crate::infra::audio_capture::CpalAudioCapture;
 use crate::infra::glossary_watcher::{
@@ -29,7 +30,9 @@ use crate::infra::storage::{validate_existing_file_path, AppStorage};
 use crate::infra::translation_engine::LlamaServerTranslationEngine;
 use crate::infra::whisper_engine::{normalize_native_path, WhisperRsEngine};
 use crate::infra::SystemClock;
-use crate::presentation::badge::position_badge_window;
+use crate::presentation::badge::{
+    sync_badge_size, BadgeMoveTracker, BadgeSizeState, BADGE_MOVED_EVENT, BADGE_MOVE_SAVE_DELAY,
+};
 use crate::presentation::commands::{
     emit_status_events, get_config, get_diagnostics, get_glossary_summary, get_history, get_status,
     list_input_devices, pick_glossary_file, pick_llama_server_file, pick_model_file,
@@ -160,6 +163,34 @@ fn spawn_recording_elapsed_ticker(
 
 /// Loads the configured Whisper model on a background thread so model I/O and CUDA/Metal
 /// initialization never block Tauri setup or WebView initialization, then notifies the UI.
+/// Saves a dragged badge position once moves have been quiet for [`BADGE_MOVE_SAVE_DELAY`].
+fn schedule_badge_drag_save(app: AppHandle, point: ScreenPoint) {
+    let Some(ticket) = app
+        .try_state::<BadgeMoveTracker>()
+        .and_then(|tracker| tracker.on_moved(point))
+    else {
+        return;
+    };
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(BADGE_MOVE_SAVE_DELAY).await;
+        let Some(point) = app.state::<BadgeMoveTracker>().take_if_latest(ticket) else {
+            return;
+        };
+        let Some(controller) = app.try_state::<Arc<AppController>>() else {
+            return;
+        };
+        match controller.save_badge_drag_position(point) {
+            Ok(()) => {
+                let _ = app.emit(BADGE_MOVED_EVENT, point);
+            }
+            Err(err) => controller.orchestrator().record_error(mask_sensitive_text(
+                &err.to_string(),
+                controller.home_dirs(),
+            )),
+        }
+    });
+}
+
 fn spawn_initial_whisper_model_load(app: AppHandle, controller: Arc<AppController>) {
     if controller.get_config().model_path.trim().is_empty() {
         return;
@@ -334,6 +365,7 @@ pub fn run() -> JuResult<()> {
                     listener_notify.notify_one();
                 }
                 if let Some(ctrl) = listener_controller.upgrade() {
+                    sync_badge_size(&listener_app, &state, &ctrl.get_config());
                     emit_status_events(&listener_app, &ctrl);
                 }
             }));
@@ -345,15 +377,17 @@ pub fn run() -> JuResult<()> {
             );
 
             presentation::tray::setup_tray(app)?;
-            position_badge_window(app.handle(), &config.badge_position);
+            app.manage(BadgeMoveTracker::default());
+            app.manage(BadgeSizeState::default());
+            sync_badge_size(app.handle(), &orchestrator.state(), &config);
             emit_status_events(app.handle(), &controller);
             spawn_initial_whisper_model_load(app.handle().clone(), Arc::clone(&controller));
             spawn_initial_translation_model_load(app.handle().clone(), Arc::clone(&controller));
 
             Ok(())
         })
-        .on_window_event(|window, event| {
-            if let WindowEvent::CloseRequested { api, .. } = event {
+        .on_window_event(|window, event| match event {
+            WindowEvent::CloseRequested { api, .. } => {
                 if window.label() == "main" {
                     api.prevent_close();
                     let _ = window.hide();
@@ -361,6 +395,13 @@ pub fn run() -> JuResult<()> {
                     api.prevent_close();
                 }
             }
+            WindowEvent::Moved(pos) if window.label() == "badge" => {
+                schedule_badge_drag_save(
+                    window.app_handle().clone(),
+                    ScreenPoint { x: pos.x, y: pos.y },
+                );
+            }
+            _ => {}
         })
         .invoke_handler(tauri::generate_handler![
             get_config,

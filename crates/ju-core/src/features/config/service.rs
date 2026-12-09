@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use url::{Host, Url};
 
-use crate::features::config::model::{AppConfig, ModeBehavior, TranscriptionRecord};
+use crate::features::config::model::{AppConfig, ModeBehavior, ScreenPoint, TranscriptionRecord};
 use crate::shared::error::{JuError, JuResult};
 
 pub const MIN_DURATION_MS_LOWER: u64 = 50;
@@ -217,6 +217,15 @@ pub fn resolve_translation_target_lang(config: &AppConfig, behavior: &ModeBehavi
         .unwrap_or_else(|| config.translation_target_lang.clone())
 }
 
+/// Decides the badge drag position kept when the settings form saves.
+/// `None` from the form clears it; `Some` keeps the latest drag even if the form copy is stale.
+pub fn resolve_badge_drag_position(
+    saved: Option<ScreenPoint>,
+    requested: Option<ScreenPoint>,
+) -> Option<ScreenPoint> {
+    requested.and(saved.or(requested))
+}
+
 /// Parses a JSON string into [`AppConfig`] and validates it.
 pub fn parse_config_json(json: &str) -> JuResult<AppConfig> {
     let config: AppConfig = serde_json::from_str(json)
@@ -260,6 +269,33 @@ mod tests {
     use crate::features::config::model::{
         BadgePosition, LanguageOutputMode, OutputDestination, RecordingTriggerMode,
     };
+
+    #[test]
+    fn badge_drag_position_is_optional_and_round_trips() {
+        let legacy = parse_config_json(r#"{ "hotkey": "Alt+Space" }"#).expect("legacy");
+        assert_eq!(legacy.badge_drag_position, None);
+
+        let config = AppConfig {
+            badge_drag_position: Some(ScreenPoint { x: -1200, y: 340 }),
+            ..AppConfig::default()
+        };
+        let json = serialize_config_json(&config).expect("serialize");
+        let parsed = parse_config_json(&json).expect("parse");
+        assert_eq!(
+            parsed.badge_drag_position,
+            Some(ScreenPoint { x: -1200, y: 340 })
+        );
+    }
+
+    #[test]
+    fn resolve_badge_drag_position_clears_on_none_and_keeps_latest_drag() {
+        let latest = Some(ScreenPoint { x: 10, y: 20 });
+        let stale = Some(ScreenPoint { x: 1, y: 2 });
+        assert_eq!(resolve_badge_drag_position(latest, None), None);
+        assert_eq!(resolve_badge_drag_position(latest, stale), latest);
+        assert_eq!(resolve_badge_drag_position(None, stale), stale);
+        assert_eq!(resolve_badge_drag_position(None, None), None);
+    }
 
     #[test]
     fn legacy_config_without_badge_position_defaults_to_bottom_right() {
