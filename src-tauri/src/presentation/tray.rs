@@ -68,7 +68,7 @@ pub fn sync_language_output_checks(app: &AppHandle, mode: &LanguageOutputMode, f
         .set_checked(*mode == LanguageOutputMode::BilingualJaEn);
 }
 
-fn reveal_main_window(app: &AppHandle, tab: Option<&str>) {
+pub(crate) fn reveal_main_window(app: &AppHandle, tab: Option<&str>) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.unminimize();
         let _ = window.show();

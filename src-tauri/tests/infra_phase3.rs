@@ -241,7 +241,7 @@ fn macos_cmdv_and_accessibility_permission_error_and_startup_quoting() {
     let quoted =
         format_windows_startup_command(std::path::Path::new(r"C:\Program Files\ju\ju.exe"))
             .expect("valid startup path");
-    assert_eq!(quoted, r#""C:\Program Files\ju\ju.exe""#);
+    assert_eq!(quoted, r#""C:\Program Files\ju\ju.exe" --autostart"#);
     assert!(matches!(
         format_windows_startup_command(std::path::Path::new("bad\"path.exe")),
         Err(JuError::ValidationError(_))

@@ -1,0 +1,12 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "main-window",
+  "description": "Lets the settings window show itself once its form is filled",
+  "windows": [
+    "main"
+  ],
+  "permissions": [
+    "core:window:allow-show",
+    "core:window:allow-set-focus"
+  ]
+}

@@ -615,6 +615,59 @@ fn scenario4_silence_short_duration_and_disabled_mode_skip() {
 }
 
 #[test]
+fn reconcile_startup_registration_reapplies_saved_flag_with_running_exe() {
+    let temp = TempDir::new().expect("tempdir");
+    let harness = build_harness(&temp, HarnessOptions::default());
+
+    harness
+        .controller
+        .reconcile_startup_registration()
+        .expect("reconcile disabled");
+    assert_eq!(
+        harness.os_adapter.startup_calls(),
+        vec![(false, r"C:\Program Files\ju\ju.exe".to_string())]
+    );
+
+    let mut enabled = harness.controller.get_config();
+    enabled.startup_enabled = true;
+    harness
+        .controller
+        .save_config(enabled)
+        .expect("enable startup");
+    harness
+        .controller
+        .reconcile_startup_registration()
+        .expect("reconcile enabled");
+    let registered = (
+        true,
+        r#""C:\Program Files\ju\ju.exe" --autostart"#.to_string(),
+    );
+    assert_eq!(
+        harness.os_adapter.startup_calls(),
+        vec![
+            (false, r"C:\Program Files\ju\ju.exe".to_string()),
+            registered.clone(),
+            registered,
+        ]
+    );
+}
+
+#[test]
+fn login_launch_keeps_settings_window_hidden() {
+    let temp = TempDir::new().expect("tempdir");
+    let harness = build_harness(&temp, HarnessOptions::default());
+    assert!(harness.controller.show_window_on_launch());
+
+    let at_login = AppController::new(
+        Arc::clone(harness.controller.orchestrator()),
+        PathBuf::from(r"C:\Program Files\ju\ju.exe"),
+        Vec::new(),
+    )
+    .with_launched_at_login(true);
+    assert!(!at_login.show_window_on_launch());
+}
+
+#[test]
 fn scenario5_invalid_config_save_rejected_preserves_existing_and_startup_sync_works() {
     let temp = TempDir::new().expect("tempdir");
     let harness = build_harness(
@@ -636,7 +689,10 @@ fn scenario5_invalid_config_save_rejected_preserves_existing_and_startup_sync_wo
         .expect("baseline valid save");
     assert_eq!(
         harness.os_adapter.startup_calls(),
-        vec![(true, "\"C:\\Program Files\\ju\\ju.exe\"".to_string())]
+        vec![(
+            true,
+            r#""C:\Program Files\ju\ju.exe" --autostart"#.to_string()
+        )]
     );
 
     // Attempt 1: Path traversal in model_path.

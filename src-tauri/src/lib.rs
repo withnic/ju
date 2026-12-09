@@ -22,9 +22,8 @@ use crate::infra::glossary_watcher::{
 use crate::infra::http_client::ReqwestEndpointClient;
 use crate::infra::orchestrator::{AppState, Orchestrator};
 use crate::infra::os_adapter::{
-    focus_existing_window, from_global_hotkey_state, parse_hotkey_binding, GlobalHotkeyRegistrar,
-    NativeOsAdapter, SingleInstanceGuard, SingleInstanceOutcome, TokioDelayScheduler,
-    SINGLE_INSTANCE_MUTEX_NAME,
+    from_global_hotkey_state, parse_hotkey_binding, GlobalHotkeyRegistrar, NativeOsAdapter,
+    TokioDelayScheduler, AUTOSTART_ARG,
 };
 use crate::infra::storage::{validate_existing_file_path, AppStorage};
 use crate::infra::translation_engine::LlamaServerTranslationEngine;
@@ -35,8 +34,8 @@ use crate::presentation::commands::{
     emit_status_events, get_config, get_diagnostics, get_glossary_summary, get_history, get_status,
     list_input_devices, pick_glossary_file, pick_llama_server_file, pick_model_file,
     pick_translation_model_file, reload_model, reload_translation_model, save_config,
-    set_default_language_output, unload_translation_model, AppController, GlossaryReloader,
-    HotkeyReloader,
+    set_default_language_output, show_window_on_launch, unload_translation_model, AppController,
+    GlossaryReloader, HotkeyReloader,
 };
 use crate::presentation::{collect_env_home_dirs, mask_sensitive_text};
 
@@ -212,15 +211,13 @@ pub fn detect_default_toranomaki_glossary_path(home_dirs: &[String]) -> Option<S
 
 /// Starts the Tauri v2 desktop application with system tray, status badge, and settings UI.
 pub fn run() -> JuResult<()> {
-    let _single_instance = match SingleInstanceGuard::acquire(SINGLE_INSTANCE_MUTEX_NAME)? {
-        SingleInstanceOutcome::Acquired(guard) => guard,
-        SingleInstanceOutcome::AlreadyRunning => {
-            focus_existing_window("ju Settings");
-            return Ok(());
-        }
-    };
-
+    // Show through Tauri, not raw Win32, so the close-to-hide state stays in sync. ADR-001
     let builder = tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            if !args.iter().any(|arg| arg == AUTOSTART_ARG) {
+                presentation::tray::reveal_main_window(app, None);
+            }
+        }))
         .setup(|app| {
             let data_dir = app.path().app_data_dir()?;
             let storage = AppStorage::new(data_dir).map_err(|e| e.to_string())?;
@@ -289,6 +286,7 @@ pub fn run() -> JuResult<()> {
 
             let controller = Arc::new(
                 AppController::new(Arc::clone(&orchestrator), exe_path, home_dirs.clone())
+                    .with_launched_at_login(std::env::args().any(|arg| arg == AUTOSTART_ARG))
                     .with_reloaders(
                         Some(hotkey_reloader),
                         Some(Arc::clone(&glossary_reloader) as Arc<dyn GlossaryReloader>),
@@ -296,6 +294,10 @@ pub fn run() -> JuResult<()> {
             );
             // Manage controller as early as possible so WebView invoke calls never race `setup()`.
             app.manage(Arc::clone(&controller));
+
+            if let Err(err) = controller.reconcile_startup_registration() {
+                startup_errors.push(err.to_string());
+            }
 
             if !config.glossary_path.trim().is_empty() {
                 if let Err(err) = glossary_reloader.start_watching(&config.glossary_path) {
@@ -371,6 +373,7 @@ pub fn run() -> JuResult<()> {
             get_history,
             get_diagnostics,
             get_status,
+            show_window_on_launch,
             reload_translation_model,
             unload_translation_model,
             set_default_language_output,

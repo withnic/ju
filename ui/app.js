@@ -270,6 +270,14 @@
       select.appendChild(opt);
     });
 
+    // Keep the saved device selectable while the list is still loading or the device is unplugged.
+    if (selectedName && !(devices || []).some(function (dev) { return dev.name === selectedName; })) {
+      const savedOpt = document.createElement("option");
+      savedOpt.value = selectedName;
+      savedOpt.textContent = selectedName;
+      select.appendChild(savedOpt);
+    }
+
     select.value = selectedName || "";
   }
 
@@ -1366,6 +1374,19 @@
     throw lastErr;
   }
 
+  // The main window starts hidden (tauri.conf.json) so an empty form is never shown.
+  async function showMainWindow() {
+    const tauri = getTauri();
+    if (!tauri || !tauri.window) return;
+    try {
+      const win = tauri.window.getCurrentWindow();
+      await win.show();
+      await win.setFocus();
+    } catch (err) {
+      setFeedback("ウインドウ表示失敗: " + String(err), true);
+    }
+  }
+
   async function init() {
     wireEvents();
 
@@ -1376,12 +1397,12 @@
     }
 
     try {
-      const [cfgRes, devicesRes, statusRes] = await Promise.allSettled([
+      const [cfgRes, statusRes] = await Promise.allSettled([
         invokeWithStartupRetry("get_config"),
-        invoke("list_input_devices"),
         invokeWithStartupRetry("get_status"),
       ]);
-      state.devices = devicesRes.status === "fulfilled" && devicesRes.value ? devicesRes.value : [];
+      // After get_config so backend state is managed; not awaited (the mic list can be slow).
+      const devicesPromise = loadDevices();
       if (cfgRes.status === "fulfilled" && cfgRes.value) {
         applyConfigToForm(cfgRes.value);
       }
@@ -1392,10 +1413,15 @@
         setFeedback("設定読込失敗: " + String(cfgRes.reason), true);
       }
       state.initialized = true;
+      if (await invoke("show_window_on_launch").catch(function () { return true; })) {
+        await showMainWindow();
+      }
+      await devicesPromise;
       await loadGlossarySummary();
       await loadDiagnostics();
     } catch (err) {
       setFeedback("初期読込失敗: " + String(err), true);
+      await showMainWindow();
     }
 
     await tauri.event.listen("ju:status-changed", function (event) {

@@ -82,6 +82,7 @@ pub struct AppController {
     home_dirs: Vec<String>,
     hotkey_reloader: Option<Arc<dyn HotkeyReloader>>,
     glossary_reloader: Option<Arc<dyn GlossaryReloader>>,
+    launched_at_login: bool,
 }
 
 impl AppController {
@@ -93,7 +94,19 @@ impl AppController {
             home_dirs,
             hotkey_reloader: None,
             glossary_reloader: None,
+            launched_at_login: false,
         }
+    }
+
+    /// Marks this process as launched by OS login startup, so the settings window stays hidden.
+    pub fn with_launched_at_login(mut self, launched_at_login: bool) -> Self {
+        self.launched_at_login = launched_at_login;
+        self
+    }
+
+    /// Whether the settings window should appear once the UI has loaded the config.
+    pub fn show_window_on_launch(&self) -> bool {
+        !self.launched_at_login
     }
 
     /// Attaches runtime reloaders for global hotkeys and glossary file watching.
@@ -120,6 +133,13 @@ impl AppController {
     /// Returns a snapshot of the active [`AppConfig`].
     pub fn get_config(&self) -> AppConfig {
         self.orchestrator.config()
+    }
+
+    /// Re-applies `startup_enabled` to the OS with the running exe path, fixing drift and moves.
+    pub fn reconcile_startup_registration(&self) -> JuResult<()> {
+        let enabled = self.orchestrator.config().startup_enabled;
+        self.orchestrator
+            .sync_startup_enabled(enabled, &self.exe_path)
     }
 
     /// Validates and persists `new_config`, syncing OS startup, hotkey, and glossary watchers.
@@ -609,6 +629,11 @@ pub fn get_diagnostics(controller: State<'_, Arc<AppController>>) -> String {
 #[tauri::command]
 pub fn get_status(controller: State<'_, Arc<AppController>>) -> AppStatus {
     controller.get_status()
+}
+
+#[tauri::command]
+pub fn show_window_on_launch(controller: State<'_, Arc<AppController>>) -> bool {
+    controller.show_window_on_launch()
 }
 
 fn resolve_dialog_start_dir(initial_path: Option<&str>) -> Option<PathBuf> {
