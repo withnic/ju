@@ -6,4 +6,4 @@
 
 # Claude Code だけへの指示
 
-* **自動検証はない**: 作業を終える前に、`.reifu.jsonc` の `hooks.verify_command` の検証コマンド（内蔵プリセットでは `reifu hook verify`）を自分で回すこと。
+* **自動検証**: `.claude/settings.json` の `Stop` フックで、応答の終わりに `.reifu.jsonc` の `hooks.verify_command` の検証コマンド（内蔵プリセットでは `reifu hook verify`）が自動で走る。フックが失敗を返したら、その出力を読んで直す。

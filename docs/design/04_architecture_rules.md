@@ -1,18 +1,18 @@
 # 共通アーキテクチャ規約：言語標準レイアウト × 3層アーキテクチャ
 
-本プロジェクトは、各言語の標準的なディレクトリ慣習（Go / Rust / TypeScript / Python）を尊重しつつ、AIエージェントのコンテキスト効率と保守性を最大化するため、**「言語標準のエントリーポイント配置」と「機能単位の縦割り（Vertical Slice）× 3層アーキテクチャ」**を組み合わせて構成する。
+本プロジェクトは、各言語の標準的なディレクトリ慣習（Go / Rust / TypeScript / Python / Kotlin）を尊重しつつ、AIエージェントのコンテキスト効率と保守性を最大化するため、**「言語標準のエントリーポイント配置」と「機能単位の縦割り（Vertical Slice）× 3層アーキテクチャ」**を組み合わせて構成する。
 
 ---
 
 ## 1. 3層の役割とプラットフォーム別マッピング
 
-すべての機能は、責務に応じて以下の3層に分離する。実装対象（CLI / Web / デスクトップ）に応じて、各層の具体的な役割を以下の通り解釈すること。
+すべての機能は、責務に応じて以下の3層に分離する。実装対象（CLI / Web / デスクトップ / モバイル（Android））に応じて、各層の具体的な役割を以下の通り解釈すること。
 
-| 層（レイヤー） | 責務（何をやるか） | CLIアプリでの実装 | Webアプリでの実装 | デスクトップアプリでの実装 |
-| :--- | :--- | :--- | :--- | :--- |
-| **1. Presentation / I/O層**<br>（外との窓口） | 入力の受付・パース、出力の整形、エラー表示・ステータス返却 | コマンド引数・フラグ解析（Cobra / clap等）、標準出力（print/表）、終了コード | HTTPルーティング（Handler / Router）、JSON入出力、フロントエンドUI | 画面UIコンポーネント、IPC通信の受付 |
-| **2. Core / Service層**<br>（アプリの脳みそ） | ビジネスロジック、業務ルール、計算、バリデーション、処理手順 | 純粋なロジック（CLIライブラリ・標準出力に非依存） | 純粋なロジック（HTTP・SQLに非依存） | 純粋なロジック（UI・OS APIに非依存） |
-| **3. Data / Infra層**<br>（永続化・外部通信） | データの読み書き（CRUD）、外部API・OS・ファイル操作 | JSON/YAML/SQLite読み書き、外部コマンド実行 | DB操作（SQL/ORM）、外部Web API・メール・AI連携 | ローカルDB（SQLite）、ファイルシステム、OS API |
+| 層（レイヤー） | 責務（何をやるか） | CLIアプリでの実装 | Webアプリでの実装 | デスクトップアプリでの実装 | モバイル（Android）アプリでの実装 |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **1. Presentation / I/O層**<br>（外との窓口） | 入力の受付・パース、出力の整形、エラー表示・ステータス返却 | コマンド引数・フラグ解析（Cobra / clap等）、標準出力（print/表）、終了コード | HTTPルーティング（Handler / Router）、JSON入出力、フロントエンドUI | 画面UIコンポーネント、IPC通信の受付 | Jetpack Compose Screen / ViewModel（UiState・イベント処理） |
+| **2. Core / Service層**<br>（アプリの脳みそ） | ビジネスロジック、業務ルール、計算、バリデーション、処理手順 | 純粋なロジック（CLIライブラリ・標準出力に非依存） | 純粋なロジック（HTTP・SQLに非依存） | 純粋なロジック（UI・OS APIに非依存） | UseCase / ドメインモデル（Android SDK・Compose に非依存な純粋 Kotlin ロジック） |
+| **3. Data / Infra層**<br>（永続化・外部通信） | データの読み書き（CRUD）、外部API・OS・ファイル操作 | JSON/YAML/SQLite読み書き、外部コマンド実行 | DB操作（SQL/ORM）、外部Web API・メール・AI連携 | ローカルDB（SQLite）、ファイルシステム、OS API | Repository 実装、Room / DataStore、HTTP API クライアント、Android OS API |
 
 ---
 
@@ -119,12 +119,37 @@ project-root/
 ```
 - **Python固有ルール:** 機械学習のモデル・推論ライブラリ（`torch`・`transformers` など）、GUI ツールキット（`tkinter` など）、ネイティブドライバ依存ライブラリ（`sounddevice` など）の読み込みは Infra（`repository.py` 等）に置いて遅延 import し、Core にはテンソルや配列・ドメイン値を受け取る純粋な処理だけを置く（Core の単体テストを重い依存やネイティブ環境なしで回すため）。また、`shared/` 配下であってもファイル・DB・OS 操作を含む基盤（`path_guard`・`manifest_io` など）は Infra 層専用とし、Core から import しない。
 
+### E. Kotlin（Android / Jetpack Compose）
+Android 標準の Gradle 構成（`app/src/main/java/<pkg>/`）をベースに、エントリーポイント（`ui/` または `app/`）の内側へ機能ごとの縦割りディレクトリ（`features/`）を配置する。
+
+```text
+project-root/
+├── app/
+│   ├── src/
+│   │   ├── main/java/<pkg>/
+│   │   │   ├── ui/ (または app/)       # 【1層目・入口】MainActivity.kt / Navigation / テーマ
+│   │   │   ├── features/               # 機能ごとの縦割り（1機能＝1パッケージ）
+│   │   │   │   └── <feature_a>/        # 例: task, note, sync
+│   │   │   │       ├── <Feature>Screen.kt     # 【1層目】Jetpack Compose UI
+│   │   │   │       ├── <Feature>ViewModel.kt  # 【1層目】UiState 管理・イベント受付
+│   │   │   │       ├── <Feature>UseCase.kt    # 【2層目】ビジネスロジック（JVM単体テストの主対象）
+│   │   │   │       ├── <Feature>Repository.kt # 【3層目】Room / DataStore / HTTP / Android OS API
+│   │   │   │       └── <Feature>Model.kt      # ドメインモデル・独自エラー型
+│   │   │   └── shared/                 # 全機能共通の基盤（DBインスタンス, HTTPクライアント, 共通UIパーツ等）
+│   │   └── test/java/<pkg>/            # JVM単体テスト（エミュレータ不要）
+│   └── build.gradle.kts
+├── settings.gradle.kts
+├── gradlew
+└── gradlew.bat
+```
+- **Kotlin（Android）固有ルール:** Core層（`UseCase` / `Model`）は `android.*` や `androidx.compose.*` を import せず純粋な Kotlin で書き、`./gradlew testDebugUnitTest` でエミュレータ不要の JVM 単体テストとして実行できるようにする。
+
 ---
 
 ## 4. AIエージェント実装時の行動規範
 
 1. **「入り口だけ言語標準、中身は縦割り3層」を守る:**
-   - Goの `cmd/`、Rustの `main.rs` + `lib.rs`、TypeScriptの `src/app/`、Python の `src/<package>/` ＋ `__main__.py` といった各言語の定石を崩さず、その内側のビジネスロジックとI/O分離を `features/` 配下の3層ルールで統一する。
+   - Goの `cmd/`、Rustの `main.rs` + `lib.rs`、TypeScriptの `src/app/`、Python の `src/<package>/` ＋ `__main__.py`、Kotlin（Android）の `app/src/main/java/<pkg>/`（`MainActivity` / Navigation）といった各言語の定石を崩さず、その内側のビジネスロジックとI/O分離を `features/` 配下の3層ルールで統一する。
 2. **3層で止める（過剰抽象化の禁止）:**
    - 4層以上の細分化（過剰なDTO詰め替えや全層への無意味なInterface/Trait定義）は行わない。Interface/Traitは、テスト時のモックや実装差し替えが明確に必要な外部I/O境界（`repository` 等）にのみ定義する。
 3. **迷ったときの配置基準:**
@@ -143,7 +168,7 @@ project-root/
 
 文章の決まりは読み飛ばされることがあるため、§2 の依存の向きはテストまたはリンターで検査する。検査は Phase 1（プロジェクトの骨格を作るフェーズ）で入れ、以後のフェーズで通し続ける。検査が落ちたときは、検査を緩めず（対象から外さず）にコードを直す。
 
-* **検査する対象（Core）:** `features/<feature>/` の `service.*`・`model.*`（TypeScript では `schema.ts` も）。小規模構成で `core/` を使う場合はその下すべて。
+* **検査する対象（Core）:** `features/<feature>/` の `service.*`・`model.*`（TypeScript では `schema.ts`、Kotlin では `*UseCase.kt`・`*Model.kt` も）。小規模構成で `core/` を使う場合はその下すべて。
 * **Core で禁止するもの:** UI・HTTP・CLI フレームワーク、標準出力、DB・SQL のクライアント、ファイル・プロセス・ネットワークの API。
 * **Presentation で禁止するもの:** DB・SQL のクライアント、外部コマンドの実行（これらは Infra を通す）。
 
@@ -168,3 +193,8 @@ project-root/
 * Core の禁止 import は `os`・`sys`・`subprocess`・`pathlib`・`shutil`・`io`・`socket`・`http`・`urllib`・`sqlite3`・`requests`・`httpx`・`argparse`・`click`・`typer`・`importlib`・`torch`・`transformers`・GUI ツールキット（`tkinter` 等）・ネイティブドライバ依存ライブラリ（`sounddevice` 等）と各サブモジュール、およびプロジェクト内の `cli`・各機能の `repository.py`・I/O や OS 操作を含む `shared/` 基盤モジュール（`path_guard`・`manifest_io` 等）。CLI では `sqlite3`・`subprocess` と各サブモジュールの直接 import を禁止する。
 * AST の `Import` と `ImportFrom` を全スコープで調べ、`as` で付けた別名にかかわらず元の名前を照合する。相対 import は対象ファイルのパッケージと `level` から解決する。`from . import repository as repo`、`from ..feature_b.repository import load`、`from <package>.features.feature_a import repository` も検出対象とする。Core では組み込みの `print(...)`・`open(...)`・`__import__(...)` の直接呼び出しも禁止する。推移 import や実行時の間接参照は対象外とする。
 * 違反時はルート相対パス・行番号・禁止対象を報告する。このテストには `slow` を付けない。Phase 1 の最小構成では規約に沿った Core を少なくとも 1 ファイル置く。
+
+### E. Kotlin（Android） — JVM 単体テスト（`app/src/test/java/<pkg>/ArchitectureTest.kt`。`./gradlew testDebugUnitTest` で回る）
+* JVM 単体テストで Core 層（`features/*/*UseCase.kt`・`*Model.kt` または `core/`）のソースコードの `import` を走査し、`android.*`・`androidx.compose.*`・`androidx.room.*`・`androidx.datastore.*`・HTTP クライアント（`retrofit2.*`・`okhttp3.*`・`io.ktor.client.*`）・`java.io.File` などの禁止依存や `println` 呼び出しがあれば失敗させる。
+* Presentation 層（`*Screen.kt`・`*ViewModel.kt`・`ui/`）の `import` に DB（`androidx.room.*`・`android.database.*`）や HTTP クライアントの直接参照があれば失敗させる（必ず Core / Repository 境界を通す）。
+* マルチモジュール構成にする場合は、Core を純粋な Kotlin/JVM モジュール（`plugins { kotlin("jvm") }`）として切り出し、Android SDK・Compose・Room を依存に含めないことでコンパイル時に遮断する。
