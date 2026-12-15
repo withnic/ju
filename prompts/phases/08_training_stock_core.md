@@ -1,75 +1,64 @@
-# Phase 8: 学習データのストック — Core（データ構造・検証・WAV・書き出し内容の組み立て）
+# Phase 8: 学習データ — Core（ログ・ストックのデータ構造、検証、WAV、書き出し内容の組み立て）
 
-## 1. 参照ドキュメント（実装前に必ず読み込むこと）
+* **レビュー**: light
+* **テスト**: small
+
+## 1. 参照ドキュメント（関係する箇所だけ読む）
 
 * `CORE.md`
-* `docs/design/01_project_overview.md`
-* `docs/design/02_data_modeling.md`
-* `docs/design/03_architecture.md`
-* `docs/design/04_architecture_rules.md`
-* `docs/specs/004_training_data_stock.md`
+* `docs/specs/004_training_data_stock.md`（§3.1〜§3.5、§5 の T1〜T7）
+* `docs/design/02_data_modeling.md`（発話ログ・学習データのストックの行と `TrainingConfig`・`UtteranceLogEntry`・`StockedUtterance`）
+* `docs/design/04_architecture_rules.md`（Core の禁止事項）
+* 起点ファイル: `crates/ju-core/src/features/config/{model.rs, service.rs}`、`crates/ju-core/src/features/mod.rs`
 
 ## 2. 今回の実装タスク
 
-このフェーズでは `crates/ju-core` を変更する（Infra・Presentation・UI の機能は次のフェーズ）。例外として、`TranscriptionRecord` に項目を足すとワークスペース全体のコンパイルが通らなくなるため、`src-tauri` で構造体リテラルを組み立てている箇所（`src-tauri/src/infra/orchestrator.rs` と `src-tauri/tests/infra_phase2.rs`）にだけ `source_text: None` を足す。Core には I/O・ファイルパス操作・時刻の取得を書かない（`clippy.toml` の禁止 API に従う）。
+`crates/ju-core` だけを変更する。Core には I/O・ファイルパス操作・時刻の取得を書かない（`clippy.toml` の禁止 API に従う）。時刻は引数で受け取る。
 
-1. **履歴と設定の拡張（`crates/ju-core/src/features/config/model.rs`, `crates/ju-core/src/features/config/service.rs`）**:
-   * `TranscriptionRecord` に `#[serde(default)] pub source_text: Option<String>` を足す。既存の `history.json`（項目なし）が `None` で読めることを単体テストで確かめる。既存のテスト・呼び出し元（上の `src-tauri` の 2 ファイルを含む）で `TranscriptionRecord` を組み立てている箇所はコンパイルが通るように `source_text: None` を足す（値の設定は Phase 9）。
-   * `TrainingConfig { auto_stock: bool, eval_ratio: f32 }`（`#[serde(default)]`、既定 `auto_stock: false`・`eval_ratio: 0.1`）を足し、`AppConfig` に `#[serde(default)] pub training: TrainingConfig` を足す。
-   * 設定の検証に `eval_ratio` を加える（有限数かつ `0.0 < eval_ratio < 0.5`。外れたら `JuError::ValidationError`）。項目のない既存の `config.json` が既定値で読めることと、`0.0`・`0.5`・`-0.1`・`NaN` が拒否されることを単体テストで確かめる。
+1. **設定の拡張（`features/config/`）**: `TrainingConfig { keep_log: bool }`（`#[serde(default)]`、既定 `false`）を足し、`AppConfig` に `#[serde(default)] pub training: TrainingConfig` を足す。`AppConfig` を構造体リテラルで組み立てている箇所が `src-tauri` にあればコンパイルが通るように `training: TrainingConfig::default()` を足す（それ以外の `src-tauri` の変更はしない）。
 
-2. **学習データの feature を新設（`crates/ju-core/src/features/training/{mod.rs, model.rs, service.rs}`、`features/mod.rs` に登録）**:
-   * `model.rs`:
-     * `StockedUtterance { id, recorded_at, stocked_at, transcription, raw_text, duration_ms: u64, exported_at: Option<String> }`（`Serialize` / `Deserialize`）
-     * `DatasetSplit { Train, Validation }`（`as_str()` で `"train"` / `"validation"`）
-     * `TrainabilityIssue { TooShort, TooLong }`
-     * `ExportRow { id, transcription, split: DatasetSplit, recorded_at, duration_ms, raw_text }`
-     * `StockSummary { count: usize, total_duration_ms: u64, unexported_count: usize }`
+2. **学習データの feature を新設（`features/training/{mod.rs, model.rs, service.rs}`、`features/mod.rs` に登録）**:
+   * `model.rs`: `UtteranceLogEntry { id, recorded_at, recorded_at_ms: u64, duration_ms: u64, raw_text, source_text, has_audio: bool }`、`StockedUtterance { id, recorded_at, stocked_at, transcription, raw_text, duration_ms: u64, exported_at: Option<String> }`、`DatasetSplit { Train, Validation }`（`as_str()`）、`TrainabilityIssue { TooShort, TooLong }`、`ExportRow { id, transcription, split, recorded_at, duration_ms, raw_text }`、`StockSummary { count, total_duration_ms, unexported_count }`。
    * `service.rs`（すべて純粋関数）:
-     * `MIN_TRAINABLE_MS = 200`, `MAX_TRAINABLE_MS = 30_000`, `TRAINING_SAMPLE_RATE = 16_000`
-     * `check_trainable_duration(duration_ms: u64) -> Result<(), TrainabilityIssue>`
-     * `normalize_transcription(text: &str) -> JuResult<String>`: CR・LF・タブを半角スペースへ、前後の空白を除く。1〜500 文字（`chars().count()`）で、制御文字を含まないこと。
-     * `validate_utterance_id(id: &str) -> JuResult<()>`: `^[A-Za-z0-9_-]{1,64}$`（正規表現クレートは足さず、文字の検査で書く）。
-     * `f32_to_pcm16(samples: &[f32]) -> Vec<i16>`: `[-1.0, 1.0]` に丸めてから `i16` へ。NaN は 0。
-     * `encode_wav_pcm16_mono(samples: &[i16], sample_rate: u32) -> Vec<u8>`: RIFF/WAVE、`fmt ` チャンク 16 バイト（PCM=1、チャンネル 1、16bit）、`data` チャンク。リトルエンディアン。
-     * `fnv1a64(bytes: &[u8]) -> u64` と `assign_split(id: &str, eval_ratio: f32) -> DatasetSplit`（ハッシュを `[0, 1)` に写して `eval_ratio` 未満なら `Validation`）。`std::collections::hash_map::DefaultHasher` は使わない。
-     * `upsert_stock(stock: &mut Vec<StockedUtterance>, item: StockedUtterance)`: 同じ `id` があれば `set_stock_transcription` と同じ規則で文言だけ更新し（`stocked_at` は維持）、なければ先頭に足す。
-     * `set_stock_transcription(stock: &mut [StockedUtterance], id: &str, transcription: String) -> bool`: 該当がなければ `false`。文言が変わったときだけ `exported_at` を `None` に戻す（同じ文言なら維持）。
-     * `remove_stock(stock: &mut Vec<StockedUtterance>, id: &str) -> bool`
-     * `parse_stock_json(json: &str) -> JuResult<Vec<StockedUtterance>>` / `serialize_stock_json(stock: &[StockedUtterance]) -> JuResult<String>`: 読み込みでは各要素の `id` を `validate_utterance_id` で検査し、`id` の重複も `ValidationError` にする。
-     * `mark_exported(stock: &mut [StockedUtterance], ids: &[String], exported_at: &str)`
-     * `export_dir_name(now_ms: u64) -> String`: UNIX エポックからのミリ秒を UTC の暦に直して `ju-dataset-YYYYMMDD-HHMMSSZ` を返す（外部クレートを足さず、日数から年月日を求める計算で書く）。
-     * `select_for_export(stock: &[StockedUtterance], only_unexported: bool, eval_ratio: f32) -> Vec<ExportRow>`（`recorded_at` の古い順、同じなら `id` の順）
-     * `summarize_stock(stock: &[StockedUtterance]) -> StockSummary`
-     * `build_metadata_csv(rows: &[ExportRow]) -> String`: ヘッダー `file_name,transcription,split`、`file_name` は `audio/<id>.wav`、改行は LF。`,`・`"`・CR・LF を含む値は `"` で囲み、`"` を `""` にする。
-     * `build_manifest_jsonl(rows: &[ExportRow], ju_version: &str) -> JuResult<String>`: 1 行 1 発話の JSON（`id`・`file_name`・`transcription`・`split`・`recorded_at`・`duration_ms`・`raw_text`・`source: "ju"`・`ju_version`）。各行の末尾は LF。
-   * 単体テスト（`service.rs` の `#[cfg(test)]`）:
-     * 長さの境界（199 / 200 / 30000 / 30001 ms）
-     * 文言（改行・タブの置換、前後の空白、空・空白のみ、500 / 501 文字、NUL などの制御文字）
-     * `id`（正常、空、65 文字、`..`、`/`、`\`、空白、日本語）
-     * `f32_to_pcm16`（`1.5`・`-1.5`・`0.0`・`NaN`・`1.0`・`-1.0`）
-     * WAV（`RIFF` / `WAVE` / `fmt ` / `data` の位置と、サンプルレート・ブロックアライン・データ長・全体長）
-     * `assign_split`（同じ `id` で同じ結果、`rec-0`〜`rec-9999` で `eval_ratio = 0.1` の割合が 0.07〜0.13 に収まる）
-     * `upsert_stock`（新規は先頭、既存は文言だけ更新）、`set_stock_transcription`（文言が変われば `exported_at` が `None`、同じなら維持、該当なしは `false`）、`remove_stock`、`mark_exported`、`select_for_export`（`only_unexported`、古い順）、`summarize_stock`
-     * `parse_stock_json`（正常、不正な `id`（`../x`）、重複した `id`、壊れた JSON）と、`serialize_stock_json` との往復
-     * `export_dir_name`（`0` → `ju-dataset-19700101-000000Z`、うるう日 `2024-02-29` を含む時刻、ミリ秒の切り捨て）
-     * `build_metadata_csv`（ヘッダー、普通の文言、`,`・`"`・改行を含む文言）、`build_manifest_jsonl`（各行が JSON として読め、項目がそろっていること）
+     * 定数: `MIN_TRAINABLE_MS = 200`、`MAX_TRAINABLE_MS = 30_000`、`TRAINING_SAMPLE_RATE = 16_000`、`LOG_RETENTION_MS = 86_400_000`、`EXPORT_EVAL_RATIO = 0.1`、文言の最大 500 文字、`id` の最大 64 文字。
+     * `check_trainable_duration(duration_ms) -> Result<(), TrainabilityIssue>`
+     * `normalize_transcription(text) -> JuResult<String>`（CR・LF・タブを半角スペースへ、トリム、1〜500 文字、制御文字なし）
+     * `validate_utterance_id(id) -> JuResult<()>`（`^[A-Za-z0-9_-]{1,64}$` を文字の検査で。正規表現クレートは足さない）
+     * `f32_to_pcm16(samples) -> Vec<i16>`（`[-1.0, 1.0]` に丸める、NaN は 0）と `encode_wav_pcm16_mono(samples, sample_rate) -> Vec<u8>`（RIFF/WAVE、`fmt ` 16 バイト、PCM=1、1ch、16bit、リトルエンディアン）
+     * `prune_expired_log(entries: &mut Vec<UtteranceLogEntry>, now_ms) -> Vec<String>`（`now_ms - recorded_at_ms > LOG_RETENTION_MS` を外し、外した `id` を返す。`recorded_at_ms > now_ms` は残す）と `log_audio_ids(entries) -> Vec<String>`（`has_audio` な `id`）
+     * `push_log_entry(entries, entry)`（先頭に足す。同じ `id` があれば置き換える）
+     * `parse_log_json` / `serialize_log_json`、`parse_stock_json` / `serialize_stock_json`（読み込みで `id` の形式と重複を検査して `ValidationError`）
+     * `stock_from_log(entry, transcription, stocked_at) -> JuResult<StockedUtterance>`（`id`・長さ・文言を検証）
+     * `upsert_stock`・`set_stock_transcription`（文言が変わったときだけ `exported_at = None`。該当なしは `false`）・`remove_stock`・`mark_exported`・`summarize_stock`
+     * `fnv1a64(bytes) -> u64` と `assign_split(id) -> DatasetSplit`（`EXPORT_EVAL_RATIO` を使う。`DefaultHasher` は使わない）
+     * `select_for_export(stock, only_unexported) -> Vec<ExportRow>`（`recorded_at` の古い順、同じなら `id` の順）
+     * `export_dir_name(now_ms) -> String`（UTC の `ju-dataset-YYYYMMDD-HHMMSSZ`。外部クレートを足さず日数から暦を計算）
+     * `build_metadata_csv(rows) -> String`（ヘッダー `file_name,transcription,split`、`audio/<id>.wav`、LF、RFC 4180 のクオート）と `build_manifest_jsonl(rows, ju_version) -> JuResult<String>`（`source: "ju"` を含む 1 行 1 JSON、行末 LF）
 
-## 3. テスト要件（実時間を待たないこと）
+## 3. このフェーズで書くテスト（`service.rs` の `#[cfg(test)]`、`config/service.rs`）
 
-* 実装中は `cargo test -p ju-core` など変更したクレートだけの軽量テスト（`-v` / `--nocapture` なし）で確認する。
-* 時刻は引数で受け取り、テストでは固定の文字列を渡す。
+* T1 `training_config_defaults_and_legacy_json`（`training` のない `config.json` が既定値で読める）
+* T2 `trainable_duration_bounds`（199 / 200 / 30000 / 30001）、`normalize_transcription_*`（改行・タブ、前後の空白、空・空白のみ、500 / 501 文字、NUL）、`validate_utterance_id_*`（正常、空、65 文字、`..`、`/`、`\`、空白、日本語）
+* T3 `pcm16_clamps`（`1.5`・`-1.5`・`1.0`・`-1.0`・`0.0`・NaN）、`wav_header_fields`（`RIFF`/`WAVE`/`fmt `/`data` の位置、サンプルレート、ブロックアライン、データ長、全体長）
+* T4 `prune_expired_log_entries`（ちょうど 24 時間は残す、+1 ms で外す、未来の時刻は残す、外した `id` が返る）
+* T5 `assign_split_is_stable` / `assign_split_ratio`（`rec-0`〜`rec-9999` で validation が 0.07〜0.13）
+* T6 `metadata_csv_*`（ヘッダー、普通の文言、`,`・`"`・改行）、`manifest_jsonl_*`（各行が JSON として読め項目がそろう）、`export_dir_name_*`（`0` → `ju-dataset-19700101-000000Z`、2024-02-29 を含む時刻、ミリ秒の切り捨て）
+* T7 `stock_*`（新規は先頭、既存は文言だけ更新、`exported_at` の戻し・維持、該当なし、削除、`mark_exported`、`select_for_export` の `only_unexported` と並び、`summarize_stock`）、`parse_log_json_*` / `parse_stock_json_*`（正常、`../x`、重複、壊れた JSON、往復）
 
-## 4. 完了条件
+## 4. テストの回し方
 
-* 仕上げの完了ゲートとして、**`reifu hook verify`** を **1 回だけ** 実行して全パスさせること（個別のフォーマッタ・Linter・全体テストを完了条件へ重複記載しない）。
-* Core の依存ルール（`clippy.toml` の禁止 API、Presentation・Infra を import しない）を守り、検査を緩めないこと。
-* `src-tauri` の変更は `source_text: None` を足すコンパイル修正だけにし、既存の結合テストを壊さないこと。
-* `BLOCKED_REPORT.md` が生成されていないこと。修復時は 3 段階エスカレーション（各 Level 最大 3 回、計上限 9 回）を守り、テスト改ざんを禁止する。
-* 一時ファイルや不要な成果物を残さず、UTF-8（BOM なし）・LF で保存すること。
+* 実装中は `cargo test -p ju-core`（`-v` / `--nocapture` なし）だけを回す。
 
-## 5. 完了時の出力
+## 5. 完了条件
 
-1. **変更ファイル一覧**: 作成・更新したファイルパスと責務の要約
-2. **テスト・検証結果**: 実行したテストと `reifu hook verify` の結果（事実のみ）
-3. **完了報告**: `docs/specs/004_training_data_stock.md` の「Core」の受け入れ基準のうち、満たしたもの
+* T1〜T7 が通ること。
+* 仕上げに **`reifu hook verify`** を **1 回だけ** 実行して全パスさせること。
+* Core の依存ルール（`clippy.toml` の禁止 API、Presentation・Infra を import しない）を守り、検査を緩めないこと。既存のテストを壊さないこと。
+* `BLOCKED_REPORT.md` が生成されていないこと。修復時は 3 段階エスカレーションを守り、テスト改ざんを禁止する。
+* UTF-8（BOM なし）・LF で保存し、一時ファイルを残さないこと。
+
+## 6. 完了時の出力
+
+1. 変更ファイル一覧と責務の要約
+2. 実行したテストと `reifu hook verify` の結果（事実のみ）
+3. `docs/specs/004_training_data_stock.md` の「Core」の受け入れ基準のうち満たしたもの

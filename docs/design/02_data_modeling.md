@@ -1,18 +1,19 @@
 # 02_data_modeling — ju
 
-> 記入ガイド: 常に最新のデータ設計・ドメイン用語・永続化仕様を保つ正本。開発中に判明したドメインルールや制約もここへ追記して育てる。
+> 記入ガイド: 常に最新のデータ設計・ドメイン用語・永続化仕様を保つ正本。開発中に判明したドメインルールや制約もここへ追記して育てる。肥大化したら（目安 20 KB 超）領域別にファイル分割し、本ファイルを短い目次にしてオンデマンド参照を保つ。
 
 ## 1. ドメイン用語・ビジネスルール
 
 | 用語 | 意味・制約 |
 | :---- | :---- |
 | **アクティブアプリ（`active_app`）** | 録音開始時または出力時にフォアグラウンドにあるウィンドウの実行ファイル名 / アプリ名（例: `WindowsTerminal.exe`, `Code.exe`, `Terminal`）。 |
-| **アプリグループ / モード（`mode_name`）** | `voice-glossary.yaml` の `app_modes`（互換キー `hex_modes`）で定義される、プロセス名リストから解決される論理モード名（例: `"プログラミング"`）。複数一致時は定義順・最長一致など決定的な順序（ソート済みキー順）で解決する。 |
+| **アプリグループ / モード（`mode_name`）** | `voice-glossary.yaml` の `app_modes`（互換キー `hex_modes`）で定義される、プロセス名リストから解決される論理モード名（例: `"プログラミング"`）。複数一致時は定義順・最長一致など決定的な順序（ソート済みキー順）で解決する。比べる名前は `active_app` と同じ（Windows では実行ファイル名、例 `Code.exe`）。Hex 用に登録された表示名（例 `Visual Studio Code`）は一致しないので、設定画面では Windows で `.exe` で終わらない登録に印を付ける。 |
 | **モード挙動（`ModeBehavior`）** | モード単位の動作上書き設定（`initial_prompt`, `language_output`, `translation_target_lang`, `bilingual_template`, `remove_fillers`, `strip_trailing_period`, `paste_shortcut_override`, `output_destination`, `endpoint_url`, `disabled`）。`disabled == true` のモードでは推論・後処理・出力・履歴保存をすべてスキップし、即座に `Idle` へ戻る。アクティブアプリが `app_modes` のいずれにも一致しない場合は既定挙動（`language_output: config.default_language_output`, `translation_target_lang: None`〔`config.translation_target_lang` を継承〕, `bilingual_template: "{ja}\n{en}"`, `remove_fillers: true`, `strip_trailing_period: false`, `paste_shortcut_override: None`, `output_destination: config.default_output_destination`, `endpoint_url: config.default_endpoint_url`, `disabled: false`）を使用する。 |
 | **翻訳エンジン（PLaMo 3 Translate）** | `pfnet/plamo-3-translate-0.8b` GGUF を `ju` が裏で自動起動・管理するローカル `llama-server`（`127.0.0.1` 限定）で実行するテキスト翻訳エンジン。フィラー除去・辞書置換後の日本語テキストを入力とし、`target_lang`（既定 `"en"`、将来の多言語拡張対応）へ翻訳する。翻訳必須モードで未ロードまたは推論失敗時は `Error` 状態へ遷移し、出力（日本語誤爆）と履歴保存を停止する。 |
 | **フィラー語除外** | `AppConfig.filler_words` に含まれる語（「あ」「あー」「え」「えー」「う」「うーん」「えーと」「あのー」等）について、単独発話、文頭、および句読点・空白で区切られた文中のフィラー語を除外する。 |
 | **Toranomaki 辞書置換（`VoiceGlossary`）** | `voice-glossary.yaml` の `terms` に基づき、文字列中の `aliases` を `term` へ置換する。**適用条件**: (1) `alias` が `alias_modes` に記載されている場合、値が `"global"` なら全モードで適用し、`Modes(vec)` なら解決済み `matched_mode` が含まれる場合のみ適用する（`[]` は不適用）。(2) `alias` が `alias_modes` に未記載の場合、`context_only == false` なら全モードで適用し、`context_only == true` なら機械置換を行わない（ヒント用途のみ）。置換は「単一パス最長一致（長い alias を優先し、置換済み区間を再走査しない）」で行い、部分一致による二重置換を防ぐ。 |
-| **学習データのストック（`StockedUtterance`）** | 履歴から選んで保存した、学習用の発話（音声と正解の文言）。学習に使えるのは長さ `200..=30000` ms（seimon の 0.2〜30 秒）の発話だけ。文言は CR・LF・タブを空白にしてトリムし、1〜500 文字・制御文字なし。`id` は元の履歴の `id` で、`^[A-Za-z0-9_-]{1,64}$` に合うものだけ（ファイル名に使うため）。書き出し時の `split`（`train` / `validation`）は `id` の FNV-1a 64bit ハッシュと `eval_ratio` で決め、何度書き出しても同じになる。同じ `id` の 2 回目のストックは文言の更新になり、書き出し後に文言を変えると `exported_at` を `None` に戻す（直した文言を再び書き出せるように）。 |
+| **発話ログ（`UtteranceLogEntry`）** | `training.keep_log == true` のとき、出力まで進んだ発話ごとに残す、学習データ選び用の記録（Whisper の出力・翻訳前の日本語・長さ・時刻。音声は学習に使える長さのときだけ）。記録から 24 時間（`LOG_RETENTION_MS`）を過ぎたものは、ログへの追加・起動・ログの表示のときに消す。アクティブなアプリ名・モード名・翻訳後の文字は持たない（ADR-002）。 |
+| **学習データのストック（`StockedUtterance`）** | 発話ログから選んで保存した、学習用の発話（音声と正解の文言）。学習に使えるのは長さ `200..=30000` ms（seimon の 0.2〜30 秒）の発話だけ。文言は CR・LF・タブを空白にしてトリムし、1〜500 文字・制御文字なし。`id` は元のログ（＝履歴と同じ形式）の `id` で、`^[A-Za-z0-9_-]{1,64}$` に合うものだけ（ファイル名に使うため）。書き出し時の `split`（`train` / `validation`）は `id` の FNV-1a 64bit ハッシュと固定の `EXPORT_EVAL_RATIO`（0.1）で決め、何度書き出しても同じになる。同じ `id` の 2 回目のストックは文言の更新になり、書き出し後に文言を変えると `exported_at` を `None` に戻す（直した文言を再び書き出せるように）。 |
 | **音響メタデータ（`AudioMetadata`）** | 録音波形（16kHz / モノラル / f32 PCM）から算出する発話メタデータ。`duration_ms`、平均/基準 `rms_db`、`normalized_volume`（`0.0〜1.0`）、推定感情ラベル `estimated_emotion`（`"neutral" \| "joy" \| "anger" \| "sadness" \| "excitement"`）を保持する。 |
 | **WSL ターミナル判定** | `active_app`（大小文字非依存比較または正規化後比較）が `wsl_terminal_processes`（既定: `WindowsTerminal.exe`, `mintty.exe`, `wezterm-gui.exe`, `Alacritty.exe`, `conhost.exe`）に含まれる場合、Windows では `Ctrl+Shift+V` を選択する。WSLg GUI（`msrdc.exe`）および一般 Windows アプリは `Ctrl+V`、macOS は `Cmd+V` を選択する。モードの `paste_shortcut_override` が指定されている場合はそれを最優先する。 |
 | **日英同時出力フォーマット** | `LanguageOutputMode::BilingualJaEn` 選択時、`bilingual_template`（例: `"{ja}\n{en}"`）の `{ja}` と `{en}` プレースホルダを日本語文字起こし結果と英語翻訳結果で置換する。 |
@@ -141,8 +142,7 @@ pub struct AppConfig {
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
 #[serde(default)]
 pub struct TrainingConfig {
-    pub auto_stock: bool, // 既定 false（true なら学習に使える長さの発話を source_text のまま自動でストック）
-    pub eval_ratio: f32,  // 既定 0.1（0.0 < eval_ratio < 0.5、有限数）
+    pub keep_log: bool, // 既定 false（true なら直近 24 時間の発話の文言と音声をログに残す）
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
@@ -183,15 +183,24 @@ pub struct TranscriptionRecord {
     pub raw_text: String,
     pub translated_text: Option<String>,
     pub final_text: String,
-    #[serde(default)]
-    pub source_text: Option<String>, // 翻訳前の後処理済み日本語（ストックの文言の初期値）。既存の履歴では None
     pub audio: AudioMetadata,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
+pub struct UtteranceLogEntry {
+    pub id: String,          // 履歴と同じ形式の id（ファイル名 <id>.wav にも使う）
+    pub recorded_at: String, // RFC 3339（UTC）
+    pub recorded_at_ms: u64, // 保持期間の判定用
+    pub duration_ms: u64,
+    pub raw_text: String,    // Whisper の出力
+    pub source_text: String, // 翻訳前の後処理済み日本語（ストックの文言の初期値）
+    pub has_audio: bool,     // 学習に使える長さのときだけ音声を保存する
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
 pub struct StockedUtterance {
-    pub id: String,            // 元の履歴の id（ファイル名 <id>.wav にも使う）
-    pub recorded_at: String,   // 元の履歴の timestamp
+    pub id: String,            // 元のログの id（ファイル名 <id>.wav にも使う）
+    pub recorded_at: String,   // 元のログの recorded_at
     pub stocked_at: String,    // RFC 3339（UTC）
     pub transcription: String, // 正解の文言（正規化済み）
     pub raw_text: String,      // Whisper の出力（比較用）
@@ -206,11 +215,11 @@ pub struct StockedUtterance {
 
 1. **`config.json`**: `AppConfig` をシリアライズして保存（バージョンフィールドやスキーマ拡張用フィールドを追加する場合は `#[serde(default)]` で後方互換を維持）。
 2. **`history.json`**: `Vec<TranscriptionRecord>` を新しい順で最大 **20 件** 保持（21 件目以降は末尾を切り詰め）。
-3. **`history_audio/<id>.wav`**: 履歴に出ている発話の録音（16kHz / モノラル / 16bit PCM の WAV）。履歴の更新ごとに、履歴の `id` にないファイルを削除する。
-4. **`training_stock/stock.json`** と **`training_stock/audio/<id>.wav`**: ストックした発話（`Vec<StockedUtterance>`、新しい順）とその音声。ストック時に `history_audio/` からコピーし、ストックの削除まで残す。`stock.json` の読み込みでは各要素の `id` の形式と重複を検査し、壊れた・不正な `stock.json` は上書きせずエラーにする。読み込み → 変更 → 保存は `TrainingStore` 内の `Mutex` で直列にする（自動ストックと設定画面の操作が同時に起こりうるため）。
+3. **`utterance_log/log.json`** と **`utterance_log/audio/<id>.wav`**: 直近 24 時間の発話ログ（`Vec<UtteranceLogEntry>`、新しい順）と、学習に使える長さの発話の録音（16kHz / モノラル / 16bit PCM の WAV）。期限切れの要素を外したあと、`has_audio` な `id` にない `*.wav` を削除する。「ログを今すぐ消去」と `keep_log` のオフで中身を消す（ストックは消さない）。`log.json` も `id` の形式と重複を検査し、壊れていれば上書きしない（文字起こしと出力は止めない）。
+4. **`training_stock/stock.json`** と **`training_stock/audio/<id>.wav`**: ストックした発話（`Vec<StockedUtterance>`、新しい順）とその音声。ストック時に `utterance_log/audio/` からコピーし、ストックの削除まで残す。`stock.json` の読み込みでは各要素の `id` の形式と重複を検査し、壊れた・不正な `stock.json` は上書きせずエラーにする。読み込み → 変更 → 保存は `TrainingStore` 内の `Mutex` で直列にする（パイプラインのログへの追加と設定画面の操作が同時に起こりうるため。`log.json` も同じロックで扱う）。
 5. **書き出し（ユーザーが選んだ親フォルダの中）**: 新規の `ju-dataset-<YYYYMMDD>-<HHMMSS>Z/`（UTC。`now_ms` から Core の純粋関数で組み立てる）に、`recorded_at` の古い順で `metadata.csv`（ヘッダー `file_name,transcription,split`、RFC 4180 のクオート）、`audio/<id>.wav`、`ju_manifest.jsonl`（`id`・`file_name`・`transcription`・`split`・`recorded_at`・`duration_ms`・`raw_text`・`source: "ju"`・`ju_version`）を書く。既存のフォルダ・ファイルは上書きしない。
-6. **`voice-glossary.yaml`**: 外部指定された Toranomaki 辞書 YAML を読み取り専用でパースし、`notify` で変更監視してホットリロードする。
-7. **アトミック保存手順**: `config.json`・`history.json`・`stock.json`・WAV の書き込み前に、親ディレクトリを `canonicalize` して境界外でないことを確認し、保存対象パスが既存なら `symlink_metadata` でシンボリックリンクでないことを検証する。その上で同一ディレクトリ内に衝突しない一時ファイル（例: `.config.json.tmp.<pid>.<counter>`）を作成して書き込み、`file.sync_all()` 実行後に `std::fs::rename` で置換する。
+6. **`voice-glossary.yaml`**: 外部指定された Toranomaki 辞書 YAML をパースし、`notify` で変更監視してホットリロードする。設定画面からの編集（spec 005）では、`serde_yaml::Value` に対して Core の純粋関数で書き換え（知らないキーと並び・先頭のコメントを保持）、書き出しを読み直して検証し、書く直前に読み直して変わっていれば中止し、元の内容を `glossary_backups/voice-glossary-<YYYYMMDD>-<HHMMSS>Z.yaml`（新しい 3 個）に残してから、辞書の親フォルダを境界にアトミックに置き換える（ADR-003）。モードのキーは既存の `hex_modes` か `app_modes`（両方あればエラー、どちらもなければ `hex_modes` を作る）。
+7. **アトミック保存手順**: `config.json`・`history.json`・`log.json`・`stock.json`・WAV・辞書の書き込み前に、親ディレクトリを `canonicalize` して境界外でないことを確認し、保存対象パスが既存なら `symlink_metadata` でシンボリックリンクでないことを検証する。その上で同一ディレクトリ内に衝突しない一時ファイル（例: `.config.json.tmp.<pid>.<counter>`）を作成して書き込み、`file.sync_all()` 実行後に `std::fs::rename` で置換する。
 
 ## 3. バリデーション・セキュリティ制約
 
