@@ -9,6 +9,8 @@ use ju_core::features::config::service::{
 };
 use ju_core::features::glossary::model::VoiceGlossary;
 use ju_core::features::routing::model::TargetOs;
+use ju_core::features::training::model::{StockedUtterance, TrainabilityIssue};
+use ju_core::features::training::service::{check_trainable_duration, validate_utterance_id};
 use ju_core::shared::error::{JuError, JuResult};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, State, WebviewWindow};
@@ -77,6 +79,60 @@ pub struct AppStatus {
     pub translation_model_loaded: bool,
     pub default_language_output: LanguageOutputMode,
     pub last_error: Option<String>,
+}
+
+/// One row of the 24-hour utterance log shown in the training tab.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogItemView {
+    pub id: String,
+    pub recorded_at: String,
+    pub duration_ms: u64,
+    pub source_text: String,
+    pub stockable: bool,
+    pub reason: Option<String>,
+    pub stocked: bool,
+}
+
+/// Counts shown at the top of the training stock list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrainingSummaryView {
+    pub log_count: usize,
+    pub stock_count: usize,
+    pub unexported_count: usize,
+    pub total_duration_ms: u64,
+}
+
+/// Result of a dataset export shown in the training tab.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportResultView {
+    pub dir: String,
+    pub count: usize,
+    pub train_count: usize,
+    pub validation_count: usize,
+    pub total_duration_ms: u64,
+}
+
+const REASON_TOO_SHORT: &str = "短すぎます";
+const REASON_TOO_LONG: &str = "30 秒を超えています";
+const REASON_NO_AUDIO: &str = "音声がありません";
+const UNREADABLE: &str = "読み込めません";
+
+fn unstockable_reason(duration_ms: u64, has_audio: bool) -> Option<String> {
+    match check_trainable_duration(duration_ms) {
+        Err(TrainabilityIssue::TooShort) => Some(REASON_TOO_SHORT.to_string()),
+        Err(TrainabilityIssue::TooLong) => Some(REASON_TOO_LONG.to_string()),
+        Ok(()) if !has_audio => Some(REASON_NO_AUDIO.to_string()),
+        Ok(()) => None,
+    }
+}
+
+fn validate_parent_dir(parent_dir: &str) -> JuResult<()> {
+    if parent_dir.trim().is_empty() {
+        return Err(JuError::ValidationError(
+            "parent_dir must not be empty".to_string(),
+        ));
+    }
+    validate_path_lexical(parent_dir, "parent_dir")
 }
 
 /// Thin Presentation-layer controller delegating validation to `ju-core` and actions to [`Orchestrator`].
@@ -396,6 +452,124 @@ impl AppController {
         self.orchestrator.history()
     }
 
+    /// Returns the utterance log (newest first) with stockability and stocked flags.
+    pub fn get_training_log(&self) -> JuResult<Vec<LogItemView>> {
+        let log = self.orchestrator.training_log()?;
+        let stock = self.orchestrator.training_stock()?;
+        Ok(log
+            .into_iter()
+            .map(|entry| {
+                let reason = unstockable_reason(entry.duration_ms, entry.has_audio);
+                let stocked = stock.iter().any(|item| item.id == entry.id);
+                LogItemView {
+                    stockable: reason.is_none(),
+                    reason,
+                    stocked,
+                    id: entry.id,
+                    recorded_at: entry.recorded_at,
+                    duration_ms: entry.duration_ms,
+                    source_text: entry.source_text,
+                }
+            })
+            .collect())
+    }
+
+    /// Clears the utterance log, keeping the training stock.
+    pub fn clear_training_log(&self) -> JuResult<()> {
+        self.orchestrator.clear_training_log()
+    }
+
+    /// Stocks a logged utterance with the corrected `transcription`.
+    pub fn stock_utterance(&self, id: &str, transcription: &str) -> JuResult<StockedUtterance> {
+        validate_utterance_id(id)?;
+        self.orchestrator.stock_utterance(id, transcription)
+    }
+
+    /// Returns the training stock (newest first).
+    pub fn list_training_stock(&self) -> JuResult<Vec<StockedUtterance>> {
+        self.orchestrator.training_stock()
+    }
+
+    /// Updates the text of a stocked utterance.
+    pub fn update_training_stock(&self, id: &str, transcription: &str) -> JuResult<()> {
+        validate_utterance_id(id)?;
+        self.orchestrator
+            .update_training_transcription(id, transcription)
+    }
+
+    /// Deletes a stocked utterance and its audio.
+    pub fn delete_training_stock(&self, id: &str) -> JuResult<()> {
+        validate_utterance_id(id)?;
+        self.orchestrator.delete_training_stock(id)
+    }
+
+    /// Returns log and stock counts plus the total stocked duration.
+    pub fn get_training_summary(&self) -> JuResult<TrainingSummaryView> {
+        let log_count = self.orchestrator.training_log()?.len();
+        let summary = self.orchestrator.training_summary()?;
+        Ok(TrainingSummaryView {
+            log_count,
+            stock_count: summary.count,
+            unexported_count: summary.unexported_count,
+            total_duration_ms: summary.total_duration_ms,
+        })
+    }
+
+    /// Exports the stock as a new dataset folder inside `parent_dir`.
+    pub fn export_training_data(
+        &self,
+        parent_dir: &str,
+        only_unexported: bool,
+    ) -> JuResult<ExportResultView> {
+        validate_parent_dir(parent_dir)?;
+        let res = self
+            .orchestrator
+            .export_training_data(Path::new(parent_dir), only_unexported)?;
+        Ok(ExportResultView {
+            dir: res.dir.to_string_lossy().into_owned(),
+            count: res.count,
+            train_count: res.train_count,
+            validation_count: res.validation_count,
+            total_duration_ms: res.total_duration_ms,
+        })
+    }
+
+    fn training_diagnostics_lines(&self) -> Vec<String> {
+        let log_count = self
+            .orchestrator
+            .training_log()
+            .map(|log| log.len().to_string())
+            .unwrap_or_else(|_| UNREADABLE.to_string());
+        let (stock_count, unexported_count, total_ms) = match self.orchestrator.training_summary() {
+            Ok(s) => (
+                s.count.to_string(),
+                s.unexported_count.to_string(),
+                s.total_duration_ms.to_string(),
+            ),
+            Err(_) => (
+                UNREADABLE.to_string(),
+                UNREADABLE.to_string(),
+                UNREADABLE.to_string(),
+            ),
+        };
+        let last_training_error = self
+            .orchestrator
+            .last_training_error()
+            .map(|msg| mask_sensitive_text(&msg, &self.home_dirs))
+            .unwrap_or_else(|| "none".to_string());
+        vec![
+            format!(
+                "training_keep_log: {}",
+                self.orchestrator.config().training.keep_log
+            ),
+            format!("training_log_count: {log_count}"),
+            format!("training_stock_count: {stock_count}"),
+            format!("training_unexported_count: {unexported_count}"),
+            format!("training_total_duration_ms: {total_ms}"),
+            format!("training_last_error: {last_training_error}"),
+        ]
+    }
+
     /// Builds a sanitized diagnostic report containing OS, model, glossary, and error state.
     ///
     /// Home directory paths and URL credentials are masked, and transcription text is never included.
@@ -434,6 +608,7 @@ impl AppController {
             "missing".to_string()
         };
 
+        let training_lines = self.training_diagnostics_lines();
         [
             format!("app_version: {}", env!("CARGO_PKG_VERSION")),
             format!("target_os: {}", status.target_os),
@@ -469,6 +644,9 @@ impl AppController {
             ),
             format!("last_error: {last_err_str}"),
         ]
+        .into_iter()
+        .chain(training_lines)
+        .collect::<Vec<_>>()
         .join("\n")
     }
 
@@ -638,6 +816,99 @@ pub fn get_history(
 #[tauri::command]
 pub fn get_diagnostics(controller: State<'_, Arc<AppController>>) -> String {
     controller.get_diagnostics()
+}
+
+#[tauri::command]
+pub fn get_training_log(
+    controller: State<'_, Arc<AppController>>,
+) -> Result<Vec<LogItemView>, String> {
+    controller
+        .get_training_log()
+        .map_err(|err| map_cmd_err(err, controller.home_dirs()))
+}
+
+#[tauri::command]
+pub fn clear_training_log(controller: State<'_, Arc<AppController>>) -> Result<(), String> {
+    controller
+        .clear_training_log()
+        .map_err(|err| map_cmd_err(err, controller.home_dirs()))
+}
+
+#[tauri::command]
+pub fn stock_utterance(
+    controller: State<'_, Arc<AppController>>,
+    id: String,
+    transcription: String,
+) -> Result<StockedUtterance, String> {
+    controller
+        .stock_utterance(&id, &transcription)
+        .map_err(|err| map_cmd_err(err, controller.home_dirs()))
+}
+
+#[tauri::command]
+pub fn list_training_stock(
+    controller: State<'_, Arc<AppController>>,
+) -> Result<Vec<StockedUtterance>, String> {
+    controller
+        .list_training_stock()
+        .map_err(|err| map_cmd_err(err, controller.home_dirs()))
+}
+
+#[tauri::command]
+pub fn update_training_stock(
+    controller: State<'_, Arc<AppController>>,
+    id: String,
+    transcription: String,
+) -> Result<(), String> {
+    controller
+        .update_training_stock(&id, &transcription)
+        .map_err(|err| map_cmd_err(err, controller.home_dirs()))
+}
+
+#[tauri::command]
+pub fn delete_training_stock(
+    controller: State<'_, Arc<AppController>>,
+    id: String,
+) -> Result<(), String> {
+    controller
+        .delete_training_stock(&id)
+        .map_err(|err| map_cmd_err(err, controller.home_dirs()))
+}
+
+#[tauri::command]
+pub fn get_training_summary(
+    controller: State<'_, Arc<AppController>>,
+) -> Result<TrainingSummaryView, String> {
+    controller
+        .get_training_summary()
+        .map_err(|err| map_cmd_err(err, controller.home_dirs()))
+}
+
+#[tauri::command]
+pub async fn export_training_data(
+    controller: State<'_, Arc<AppController>>,
+    parent_dir: String,
+    only_unexported: bool,
+) -> Result<ExportResultView, String> {
+    let worker = Arc::clone(&controller);
+    let joined = tauri::async_runtime::spawn_blocking(move || {
+        worker.export_training_data(&parent_dir, only_unexported)
+    })
+    .await;
+    match joined {
+        Ok(res) => res.map_err(|err| map_cmd_err(err, controller.home_dirs())),
+        Err(err) => Err(format!("export task failed: {err}")),
+    }
+}
+
+#[tauri::command]
+pub async fn pick_export_dir(window: WebviewWindow) -> Result<Option<String>, String> {
+    let handle = rfd::AsyncFileDialog::new()
+        .set_title("学習データの書き出し先フォルダを選択")
+        .set_parent(&window)
+        .pick_folder()
+        .await;
+    Ok(handle.map(|dir| dir.path().to_string_lossy().into_owned()))
 }
 
 #[tauri::command]

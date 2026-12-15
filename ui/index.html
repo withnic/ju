@@ -34,6 +34,7 @@
       <button type="button" class="tab" data-tab="glossary-output">辞書・後処理・出力</button>
       <button type="button" class="tab" data-tab="modes">モード別ルール</button>
       <button type="button" class="tab" data-tab="history">履歴 (20)</button>
+      <button type="button" class="tab" data-tab="training">学習データ</button>
       <button type="button" class="tab" data-tab="diagnostics">診断</button>
     </nav>
 
@@ -273,6 +274,44 @@
             <button id="refresh-history-btn" type="button" class="btn">更新</button>
           </div>
           <div id="history-list" class="stack"></div>
+        </div>
+      </section>
+
+      <section id="tab-training" class="tab-panel">
+        <div class="card">
+          <div class="section-header">
+            <h2>発話ログの設定</h2>
+            <button id="refresh-training-btn" type="button" class="btn">更新</button>
+          </div>
+          <div class="form-grid">
+            <label class="field checkbox-field">
+              <input id="training-keep-log" type="checkbox" />
+              <span>直近 24 時間の発話を保存する</span>
+            </label>
+            <p class="hint">保存した文言と音声はこの PC のアプリのデータフォルダにだけ置き、外部へは送りません。24 時間を過ぎたものは自動で消えます。</p>
+            <div class="row">
+              <button id="clear-training-log-btn" type="button" class="btn btn--danger">ログを今すぐ消去</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2>直近 24 時間の発話</h2>
+          <div id="training-log-list" class="stack"></div>
+        </div>
+
+        <div class="card">
+          <h2>ストック</h2>
+          <p id="training-summary" class="hint"></p>
+          <div class="row">
+            <label class="field checkbox-field">
+              <input id="training-only-unexported" type="checkbox" checked />
+              <span>まだ書き出していないものだけ</span>
+            </label>
+            <button id="export-training-btn" type="button" class="btn btn--primary">書き出し…</button>
+          </div>
+          <p id="training-export-result" class="hint"></p>
+          <div id="training-stock-list" class="stack"></div>
         </div>
       </section>
 

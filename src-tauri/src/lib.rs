@@ -34,11 +34,13 @@ use crate::presentation::badge::{
     sync_badge_size, BadgeMoveTracker, BadgeSizeState, BADGE_MOVED_EVENT, BADGE_MOVE_SAVE_DELAY,
 };
 use crate::presentation::commands::{
-    emit_status_events, get_config, get_diagnostics, get_glossary_summary, get_history, get_status,
-    list_input_devices, pick_glossary_file, pick_llama_server_file, pick_model_file,
-    pick_translation_model_file, reload_model, reload_translation_model, save_config,
-    set_default_language_output, show_window_on_launch, unload_translation_model, AppController,
-    GlossaryReloader, HotkeyReloader,
+    clear_training_log, delete_training_stock, emit_status_events, export_training_data,
+    get_config, get_diagnostics, get_glossary_summary, get_history, get_status, get_training_log,
+    get_training_summary, list_input_devices, list_training_stock, pick_export_dir,
+    pick_glossary_file, pick_llama_server_file, pick_model_file, pick_translation_model_file,
+    reload_model, reload_translation_model, save_config, set_default_language_output,
+    show_window_on_launch, stock_utterance, unload_translation_model, update_training_stock,
+    AppController, GlossaryReloader, HotkeyReloader,
 };
 use crate::presentation::{collect_env_home_dirs, mask_sensitive_text};
 
@@ -420,7 +422,16 @@ pub fn run() -> JuResult<()> {
             unload_translation_model,
             set_default_language_output,
             pick_translation_model_file,
-            pick_llama_server_file
+            pick_llama_server_file,
+            get_training_log,
+            clear_training_log,
+            stock_utterance,
+            list_training_stock,
+            update_training_stock,
+            delete_training_stock,
+            get_training_summary,
+            pick_export_dir,
+            export_training_data
         ]);
 
     let app = builder

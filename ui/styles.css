@@ -261,6 +261,15 @@ textarea {
   color: #fecaca;
 }
 
+.btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.btn:disabled:hover {
+  border-color: var(--border);
+}
+
 .hint {
   margin: 4px 0;
   font-size: 12px;

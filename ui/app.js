@@ -17,7 +17,7 @@
     "top_center",
     "top_left",
   ];
-  const TAB_NAMES = ["input-audio", "models-translation", "glossary-output", "modes", "history", "diagnostics"];
+  const TAB_NAMES = ["input-audio", "models-translation", "glossary-output", "modes", "history", "training", "diagnostics"];
 
   const DRAGGED_BADGE_POSITION = "dragged";
 
@@ -138,6 +138,7 @@
     isSaving: false,
     autoSavePending: false,
     initialized: false,
+    trainingLoadSeq: 0,
   };
 
   function getTauri() {
@@ -186,6 +187,8 @@
     });
     if (tabName === "history") {
       void loadHistory();
+    } else if (tabName === "training") {
+      void loadTraining();
     } else if (tabName === "diagnostics") {
       void loadDiagnostics();
     }
@@ -571,6 +574,7 @@
     document.getElementById("default-output-destination").value = cfg.default_output_destination || "active_window_paste";
     document.getElementById("default-endpoint-url").value = cfg.default_endpoint_url || "";
     document.getElementById("allow-external-endpoints").checked = Boolean(cfg.allow_external_endpoints);
+    document.getElementById("training-keep-log").checked = isKeepLogOn(cfg);
 
     renderModeBehaviors();
   }
@@ -634,6 +638,9 @@
     base.default_output_destination = document.getElementById("default-output-destination").value;
     base.default_endpoint_url = defaultEndpoint ? defaultEndpoint : null;
     base.allow_external_endpoints = document.getElementById("allow-external-endpoints").checked;
+    base.training = Object.assign({}, base.training, {
+      keep_log: document.getElementById("training-keep-log").checked,
+    });
     base.mode_behaviors = (base.mode_behaviors || []).map(function (mode) {
       const targetLang = typeof mode.translation_target_lang === "string" ? mode.translation_target_lang.trim() : "";
       return Object.assign({}, mode, {
@@ -790,6 +797,314 @@
     }
   }
 
+  const KEEP_LOG_OFF_CONFIRM = "保存済みのログ（文言と音声）を消します。ストックは残ります。よろしいですか？";
+  const CLEAR_LOG_CONFIRM = "直近 24 時間の発話ログ（文言と音声）を今すぐ消します。ストックは残ります。よろしいですか？";
+  const MS_PER_SECOND = 1000;
+  const SECONDS_PER_MINUTE = 60;
+
+  function isKeepLogOn(cfg) {
+    return Boolean(cfg && cfg.training && cfg.training.keep_log);
+  }
+
+  function isTabActive(tabName) {
+    const panel = document.getElementById("tab-" + tabName);
+    return Boolean(panel && panel.classList.contains("is-active"));
+  }
+
+  function formatDurationMs(ms) {
+    const totalSeconds = Number(ms) / MS_PER_SECOND;
+    if (totalSeconds < SECONDS_PER_MINUTE) {
+      return totalSeconds.toFixed(1) + " 秒";
+    }
+    const minutes = Math.floor(totalSeconds / SECONDS_PER_MINUTE);
+    const seconds = Math.round(totalSeconds - minutes * SECONDS_PER_MINUTE);
+    return String(minutes) + " 分 " + String(seconds) + " 秒";
+  }
+
+  function formatLocalTime(iso) {
+    const date = new Date(iso);
+    return Number.isNaN(date.getTime()) ? String(iso) : date.toLocaleString();
+  }
+
+  function createButton(label, className, onClick) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = className;
+    btn.textContent = label;
+    btn.addEventListener("click", onClick);
+    return btn;
+  }
+
+  function createTextInput(value) {
+    const input = document.createElement("input");
+    input.type = "text";
+    input.value = value || "";
+    return input;
+  }
+
+  function appendHint(listEl, text) {
+    const p = document.createElement("p");
+    p.className = "hint";
+    p.textContent = text;
+    listEl.appendChild(p);
+  }
+
+  // Disables the button while `action` runs, then reloads the training tab.
+  async function runTrainingAction(btn, action, successText, errorPrefix) {
+    if (btn) btn.disabled = true;
+    try {
+      await action();
+      if (successText) setFeedback(successText, false);
+    } catch (err) {
+      setFeedback(errorPrefix + ": " + String(err), true);
+    } finally {
+      if (btn) btn.disabled = false;
+      await loadTraining();
+    }
+  }
+
+  function renderTrainingSummary(summary) {
+    const el = document.getElementById("training-summary");
+    if (!el) return;
+    el.textContent =
+      "ストック " +
+      String(summary.stock_count) +
+      " 件（未書き出し " +
+      String(summary.unexported_count) +
+      " 件）／ 合計 " +
+      formatDurationMs(summary.total_duration_ms) +
+      " ／ ログ " +
+      String(summary.log_count) +
+      " 件";
+  }
+
+  function renderTrainingLog(items) {
+    const listEl = document.getElementById("training-log-list");
+    if (!listEl) return;
+    clearChildren(listEl);
+    if (!items || items.length === 0) {
+      appendHint(
+        listEl,
+        isKeepLogOn(state.config)
+          ? "直近 24 時間の発話はありません。"
+          : "発話ログは保存していません。上のチェックをオンにすると、これからの発話が残ります。"
+      );
+      return;
+    }
+    items.forEach(function (item) {
+      const card = document.createElement("article");
+      card.className = "subcard";
+
+      const header = document.createElement("div");
+      header.className = "subcard__header";
+      const meta = document.createElement("div");
+      meta.className = "history-meta";
+      meta.textContent = formatLocalTime(item.recorded_at) + " | " + formatDurationMs(item.duration_ms);
+      header.appendChild(meta);
+
+      const input = createTextInput(item.source_text);
+      const actions = document.createElement("div");
+      actions.className = "row";
+      const stockBtn = createButton(item.stocked ? "文言を更新" : "ストック", "btn", function () {
+        void runTrainingAction(
+          stockBtn,
+          function () {
+            return invoke("stock_utterance", { id: item.id, transcription: input.value });
+          },
+          "ストックしました",
+          "ストック失敗"
+        );
+      });
+      stockBtn.disabled = !item.stockable;
+      actions.appendChild(stockBtn);
+      header.appendChild(actions);
+      card.appendChild(header);
+
+      const row = document.createElement("div");
+      row.className = "row";
+      row.appendChild(input);
+      card.appendChild(row);
+
+      const notes = [];
+      if (item.reason) notes.push("ストックできません: " + item.reason);
+      if (item.stocked) notes.push("ストック済み");
+      if (notes.length > 0) {
+        const note = document.createElement("p");
+        note.className = "hint";
+        note.textContent = notes.join(" ／ ");
+        card.appendChild(note);
+      }
+      listEl.appendChild(card);
+    });
+  }
+
+  function renderTrainingStock(items) {
+    const listEl = document.getElementById("training-stock-list");
+    if (!listEl) return;
+    clearChildren(listEl);
+    if (!items || items.length === 0) {
+      appendHint(listEl, "ストックはまだありません。");
+      return;
+    }
+    items.forEach(function (item) {
+      const card = document.createElement("article");
+      card.className = "subcard";
+
+      const header = document.createElement("div");
+      header.className = "subcard__header";
+      const meta = document.createElement("div");
+      meta.className = "history-meta";
+      meta.textContent =
+        formatLocalTime(item.recorded_at) +
+        " | " +
+        formatDurationMs(item.duration_ms) +
+        " | " +
+        (item.exported_at ? "書き出し済み (" + formatLocalTime(item.exported_at) + ")" : "未書き出し");
+      header.appendChild(meta);
+
+      const input = createTextInput(item.transcription);
+      const actions = document.createElement("div");
+      actions.className = "row";
+      const saveBtn = createButton("保存", "btn", function () {
+        void runTrainingAction(
+          saveBtn,
+          function () {
+            return invoke("update_training_stock", { id: item.id, transcription: input.value });
+          },
+          "ストックの文言を保存しました",
+          "保存失敗"
+        );
+      });
+      const deleteBtn = createButton("削除", "btn btn--danger", function () {
+        if (!window.confirm("このストック（文言と音声）を削除します。よろしいですか？")) return;
+        void runTrainingAction(
+          deleteBtn,
+          function () {
+            return invoke("delete_training_stock", { id: item.id });
+          },
+          "ストックを削除しました",
+          "削除失敗"
+        );
+      });
+      actions.appendChild(saveBtn);
+      actions.appendChild(deleteBtn);
+      header.appendChild(actions);
+      card.appendChild(header);
+
+      const row = document.createElement("div");
+      row.className = "row";
+      row.appendChild(input);
+      card.appendChild(row);
+      listEl.appendChild(card);
+    });
+  }
+
+  async function loadTraining() {
+    state.trainingLoadSeq += 1;
+    const seq = state.trainingLoadSeq;
+    const results = await Promise.allSettled([
+      invoke("get_training_summary"),
+      invoke("get_training_log"),
+      invoke("list_training_stock"),
+    ]);
+    // A newer reload started while this one was waiting; let it render instead.
+    if (seq !== state.trainingLoadSeq) return;
+
+    const errors = [];
+    const summaryEl = document.getElementById("training-summary");
+    if (results[0].status === "fulfilled") {
+      renderTrainingSummary(results[0].value);
+    } else {
+      if (summaryEl) summaryEl.textContent = "件数を読み込めません";
+      errors.push(String(results[0].reason));
+    }
+    if (results[1].status === "fulfilled") {
+      renderTrainingLog(results[1].value);
+    } else {
+      const logEl = document.getElementById("training-log-list");
+      if (logEl) {
+        clearChildren(logEl);
+        appendHint(logEl, "発話ログを読み込めません: " + String(results[1].reason));
+      }
+      errors.push(String(results[1].reason));
+    }
+    if (results[2].status === "fulfilled") {
+      renderTrainingStock(results[2].value);
+    } else {
+      const stockEl = document.getElementById("training-stock-list");
+      if (stockEl) {
+        clearChildren(stockEl);
+        appendHint(stockEl, "ストックを読み込めません: " + String(results[2].reason));
+      }
+      errors.push(String(results[2].reason));
+    }
+    if (errors.length > 0) {
+      setFeedback("学習データの読み込み失敗: " + errors[0], true);
+    }
+  }
+
+  function handleKeepLogChange() {
+    const checkbox = document.getElementById("training-keep-log");
+    if (!checkbox.checked && isKeepLogOn(state.config) && !window.confirm(KEEP_LOG_OFF_CONFIRM)) {
+      checkbox.checked = true;
+      return;
+    }
+    scheduleAutoSave(0);
+  }
+
+  function handleClearTrainingLog() {
+    if (!window.confirm(CLEAR_LOG_CONFIRM)) return;
+    void runTrainingAction(
+      document.getElementById("clear-training-log-btn"),
+      function () {
+        return invoke("clear_training_log");
+      },
+      "発話ログを消去しました",
+      "ログ消去失敗"
+    );
+  }
+
+  async function handleExportTraining() {
+    const btn = document.getElementById("export-training-btn");
+    const resultEl = document.getElementById("training-export-result");
+    let parentDir;
+    try {
+      parentDir = await invoke("pick_export_dir");
+    } catch (err) {
+      setFeedback("フォルダ選択失敗: " + String(err), true);
+      return;
+    }
+    if (!parentDir) return;
+    const onlyUnexported = document.getElementById("training-only-unexported").checked;
+    if (resultEl) resultEl.textContent = "";
+    await runTrainingAction(
+      btn,
+      async function () {
+        setFeedback("書き出し中…", false);
+        const res = await invoke("export_training_data", {
+          parentDir: parentDir,
+          onlyUnexported: onlyUnexported,
+        });
+        if (resultEl) {
+          resultEl.textContent =
+            "書き出しました: " +
+            String(res.dir) +
+            "（" +
+            String(res.count) +
+            " 件 / train " +
+            String(res.train_count) +
+            " / validation " +
+            String(res.validation_count) +
+            " / 合計 " +
+            formatDurationMs(res.total_duration_ms) +
+            "）";
+        }
+      },
+      "学習データを書き出しました",
+      "書き出し失敗"
+    );
+  }
+
   function hasEmptyModeName(cfg) {
     return (cfg.mode_behaviors || []).some(function (mode) {
       return !mode.mode_name || !mode.mode_name.trim();
@@ -830,11 +1145,15 @@
     state.autoSavePending = false;
     setFeedback("保存中…", false);
     const prevGlossaryPath = state.config.glossary_path || "";
+    const prevKeepLog = isKeepLogOn(state.config);
     try {
       const saved = await invoke("save_config", { config: payload });
       state.config = JSON.parse(JSON.stringify(saved));
       if ((saved.glossary_path || "") !== prevGlossaryPath) {
         await loadGlossarySummary();
+      }
+      if (isKeepLogOn(saved) !== prevKeepLog && isTabActive("training")) {
+        void loadTraining();
       }
       renderStatus(await invoke("get_status"));
       setFeedback("自動保存しました ✓", false);
@@ -1364,6 +1683,14 @@
     });
     document.getElementById("refresh-history-btn").addEventListener("click", function () {
       void loadHistory();
+    });
+    document.getElementById("training-keep-log").addEventListener("change", handleKeepLogChange);
+    document.getElementById("clear-training-log-btn").addEventListener("click", handleClearTrainingLog);
+    document.getElementById("refresh-training-btn").addEventListener("click", function () {
+      void loadTraining();
+    });
+    document.getElementById("export-training-btn").addEventListener("click", function () {
+      void handleExportTraining();
     });
     document.getElementById("refresh-diagnostics-btn").addEventListener("click", function () {
       void loadDiagnostics();
