@@ -176,6 +176,17 @@ fn add_term_updates_file_and_glossary() {
         GLOSSARY
     );
     assert_eq!(h.orchestrator.last_glossary_error(), None);
+
+    let rejected = h
+        .orchestrator
+        .add_glossary_term("Other", &strings(&["ゼッド"]), false, "")
+        .expect_err("alias owned by another term");
+    assert_validation(rejected, "『Zed』");
+    let summary = h.orchestrator.last_glossary_error().expect("recorded");
+    assert!(
+        !summary.contains("Zed") && !summary.contains("ゼッド"),
+        "{summary}"
+    );
 }
 
 #[test]

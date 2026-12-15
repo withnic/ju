@@ -40,6 +40,9 @@ use crate::infra::training_store::{ExportResult, TrainingStore};
 use crate::infra::translation_engine::TranslationEngine;
 use crate::infra::whisper_engine::{ComputeBackend, WhisperEngine};
 
+/// Diagnostics summary for a glossary edit rejected by validation (the message itself is not kept).
+const GLOSSARY_EDIT_REJECTED_SUMMARY: &str = "validation error: glossary edit was rejected";
+
 /// Observable runtime state machine of the [`Orchestrator`] (used by tray and status badge UI).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "state")]
@@ -949,14 +952,28 @@ impl Orchestrator {
         f: impl FnOnce(&mut GlossaryDocument) -> JuResult<EditOutcome>,
     ) -> JuResult<EditOutcome> {
         let path = self.config().glossary_path;
-        match self.glossary_editor.edit(&path, self.clock.now_ms(), f) {
+        let mut edit_rejected = false;
+        let result = self
+            .glossary_editor
+            .edit(&path, self.clock.now_ms(), |document| {
+                let outcome = f(document);
+                edit_rejected = outcome.is_err();
+                outcome
+            });
+        match result {
             Ok((glossary, outcome)) => {
                 self.update_glossary(glossary);
                 self.set_last_glossary_error(None);
                 Ok(outcome)
             }
             Err(err) => {
-                self.set_last_glossary_error(Some(err.to_string()));
+                // Edit-rejection messages quote terms and aliases; diagnostics must not carry them.
+                let summary = if edit_rejected {
+                    GLOSSARY_EDIT_REJECTED_SUMMARY.to_string()
+                } else {
+                    err.to_string()
+                };
+                self.set_last_glossary_error(Some(summary));
                 Err(err)
             }
         }
