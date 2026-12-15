@@ -1,6 +1,6 @@
 # Phase 12: 辞書の編集 — アプリの候補、Tauri コマンドと辞書タブの UI
 
-* **レビュー**: full（Windows の `EnumWindows` の FFI を含むため）
+* **レビュー**: full
 * **テスト**: small
 
 ## 1. 参照ドキュメント（関係する箇所だけ読む）
