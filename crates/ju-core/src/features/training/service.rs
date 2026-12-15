@@ -5,6 +5,7 @@ use serde::Serialize;
 use crate::features::training::model::{
     DatasetSplit, ExportRow, StockSummary, StockedUtterance, TrainabilityIssue, UtteranceLogEntry,
 };
+use crate::shared::clock::utc_compact_timestamp;
 use crate::shared::error::{JuError, JuResult};
 
 /// Shortest utterance usable for training (seimon accepts 0.2–30 s).
@@ -38,11 +39,6 @@ const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 /// Bits kept from the hash to build a uniform `f64` in `[0, 1)`.
 const SPLIT_HASH_SHIFT: u32 = 11;
 const SPLIT_HASH_BITS: u32 = 53;
-
-const MS_PER_SECOND: u64 = 1_000;
-const SECONDS_PER_DAY: u64 = 86_400;
-const SECONDS_PER_HOUR: u64 = 3_600;
-const SECONDS_PER_MINUTE: u64 = 60;
 
 /// Checks that an utterance length is within the trainable range.
 pub fn check_trainable_duration(duration_ms: u64) -> Result<(), TrainabilityIssue> {
@@ -336,32 +332,6 @@ pub fn select_for_export(stock: &[StockedUtterance], only_unexported: bool) -> V
             .then_with(|| a.id.cmp(&b.id))
     });
     rows
-}
-
-/// Converts days since 1970-01-01 to a proleptic Gregorian `(year, month, day)`.
-fn civil_from_days(days: u64) -> (u64, u64, u64) {
-    // Howard Hinnant's days_from_civil inverse, shifted so the era starts on 0000-03-01.
-    let z = days + 719_468;
-    let era = z / 146_097;
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = yoe + era * 400 + u64::from(month <= 2);
-    (year, month, day)
-}
-
-/// Formats `now_ms` as UTC `YYYYMMDD-HHMMSS` (milliseconds truncated).
-pub fn utc_compact_timestamp(now_ms: u64) -> String {
-    let secs = now_ms / MS_PER_SECOND;
-    let (year, month, day) = civil_from_days(secs / SECONDS_PER_DAY);
-    let sec_of_day = secs % SECONDS_PER_DAY;
-    let hour = sec_of_day / SECONDS_PER_HOUR;
-    let minute = sec_of_day % SECONDS_PER_HOUR / SECONDS_PER_MINUTE;
-    let second = sec_of_day % SECONDS_PER_MINUTE;
-    format!("{year:04}{month:02}{day:02}-{hour:02}{minute:02}{second:02}")
 }
 
 /// Name of the export folder created inside the chosen parent directory.

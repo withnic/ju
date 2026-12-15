@@ -10,6 +10,10 @@ use ju_core::features::config::model::{
 use ju_core::features::config::service::{
     resolve_mode_behavior, resolve_translation_target_lang, validate_config,
 };
+use ju_core::features::glossary::edit::{
+    add_app_to_mode, add_mode, add_term, alias_collisions, remove_alias, remove_app_from_mode,
+    remove_mode, remove_term, EditOutcome, GlossaryDocument,
+};
 use ju_core::features::glossary::model::VoiceGlossary;
 use ju_core::features::glossary::service::resolve_mode;
 use ju_core::features::pipeline::model::SkipReason;
@@ -25,6 +29,7 @@ use serde::{Deserialize, Serialize};
 use tokio::task::JoinHandle;
 
 use crate::infra::audio_capture::{AudioCapture, AudioDeviceInfo};
+use crate::infra::glossary_editor::{GlossaryEditor, GLOSSARY_BACKUP_DIR_NAME};
 use crate::infra::http_client::EndpointClient;
 use crate::infra::os_adapter::{
     paste_with_optional_restore, DelayScheduler, HotkeyAction, HotkeyKeyEvent,
@@ -113,6 +118,8 @@ pub struct Orchestrator {
     pending_http_tasks: Mutex<Vec<JoinHandle<()>>>,
     training: TrainingStore,
     last_training_error: Mutex<Option<String>>,
+    glossary_editor: GlossaryEditor,
+    last_glossary_error: Mutex<Option<String>>,
 }
 
 impl Orchestrator {
@@ -134,6 +141,8 @@ impl Orchestrator {
         validate_config(&initial_config)?;
         let trigger_mode = initial_config.trigger_mode.clone();
         let training = TrainingStore::new(storage.base_dir());
+        let glossary_editor =
+            GlossaryEditor::new(storage.base_dir().join(GLOSSARY_BACKUP_DIR_NAME));
         Ok(Self {
             storage,
             audio_capture,
@@ -155,6 +164,8 @@ impl Orchestrator {
             pending_http_tasks: Mutex::new(Vec::new()),
             training,
             last_training_error: Mutex::new(None),
+            glossary_editor,
+            last_glossary_error: Mutex::new(None),
         })
     }
 
@@ -911,6 +922,105 @@ impl Orchestrator {
             &self.clock.now_iso(),
             env!("CARGO_PKG_VERSION"),
         )
+    }
+
+    /// Returns the glossary editor (tests use it to inject a concurrent change).
+    pub fn glossary_editor(&self) -> &GlossaryEditor {
+        &self.glossary_editor
+    }
+
+    /// Returns the last failed glossary save, if the latest one failed.
+    pub fn last_glossary_error(&self) -> Option<String> {
+        match self.last_glossary_error.lock() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+
+    fn set_last_glossary_error(&self, message: Option<String>) {
+        match self.last_glossary_error.lock() {
+            Ok(mut guard) => *guard = message,
+            Err(poisoned) => *poisoned.into_inner() = message,
+        }
+    }
+
+    fn edit_glossary(
+        &self,
+        f: impl FnOnce(&mut GlossaryDocument) -> JuResult<EditOutcome>,
+    ) -> JuResult<EditOutcome> {
+        let path = self.config().glossary_path;
+        match self.glossary_editor.edit(&path, self.clock.now_ms(), f) {
+            Ok((glossary, outcome)) => {
+                self.update_glossary(glossary);
+                self.set_last_glossary_error(None);
+                Ok(outcome)
+            }
+            Err(err) => {
+                self.set_last_glossary_error(Some(err.to_string()));
+                Err(err)
+            }
+        }
+    }
+
+    /// Adds a term (or new aliases to an existing term) to the glossary file.
+    pub fn add_glossary_term(
+        &self,
+        term: &str,
+        aliases: &[String],
+        context_only: bool,
+        note: &str,
+    ) -> JuResult<EditOutcome> {
+        self.edit_glossary(|doc| add_term(doc, term, aliases, context_only, note))
+    }
+
+    /// Lists `(other term, text)` pairs that overlap the new aliases (no write).
+    pub fn check_alias_collisions(
+        &self,
+        term: &str,
+        aliases: &[String],
+    ) -> JuResult<Vec<(String, String)>> {
+        let document = self
+            .glossary_editor
+            .read_document(&self.config().glossary_path)?;
+        Ok(alias_collisions(&document, term, aliases))
+    }
+
+    /// Removes every entry of `term` from the glossary file.
+    pub fn remove_glossary_term(&self, term: &str) -> JuResult<EditOutcome> {
+        self.edit_glossary(|doc| remove_term(doc, term).map(|_| EditOutcome::default()))
+    }
+
+    /// Removes one alias of `term` from the glossary file.
+    pub fn remove_glossary_alias(&self, term: &str, alias: &str) -> JuResult<EditOutcome> {
+        self.edit_glossary(|doc| remove_alias(doc, term, alias).map(|()| EditOutcome::default()))
+    }
+
+    /// Adds an empty mode to the glossary file.
+    pub fn add_glossary_mode(&self, name: &str) -> JuResult<EditOutcome> {
+        self.edit_glossary(|doc| add_mode(doc, name).map(|()| EditOutcome::default()))
+    }
+
+    /// Removes a mode from the glossary file (warns when a mode rule still uses the name).
+    pub fn remove_glossary_mode(&self, name: &str) -> JuResult<EditOutcome> {
+        let behavior_names: Vec<String> = self
+            .config()
+            .mode_behaviors
+            .iter()
+            .map(|behavior| behavior.mode_name.clone())
+            .collect();
+        self.edit_glossary(|doc| remove_mode(doc, name, &behavior_names))
+    }
+
+    /// Adds an app to a mode in the glossary file.
+    pub fn add_app_to_mode(&self, mode: &str, app: &str) -> JuResult<EditOutcome> {
+        self.edit_glossary(|doc| add_app_to_mode(doc, mode, app))
+    }
+
+    /// Removes an app from a mode in the glossary file.
+    pub fn remove_app_from_mode(&self, mode: &str, app: &str) -> JuResult<EditOutcome> {
+        self.edit_glossary(|doc| {
+            remove_app_from_mode(doc, mode, app).map(|()| EditOutcome::default())
+        })
     }
 
     fn dispatch_http_async(
