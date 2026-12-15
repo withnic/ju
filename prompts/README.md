@@ -46,7 +46,7 @@ reifu logs -f
 
 停止した場合は `reifu logs` で進捗を確認し、原因を解消してから `--resume` で再開します。自動実行時は reifu がコミットするので、フェーズプロンプトからコミット指示を外してください。
 
-コミット前に `reifu` 側でも検証コマンドを強制したい場合は、`.reifu.jsonc` の `workflow.gate_steps` を設定し `reifu gate approve` で承認します（未設定の場合は警告が出ますが、そのまま続行できます）。
+コミット前に `reifu` 側でも検証コマンドを強制したい場合は、`.reifu.jsonc` の `workflow.gate_steps`（すべてのフェーズで回すコマンド）か `workflow.gate_test_sizes`（テストの大きさごとのコマンド。フェーズの `* **テスト**:` の大きさ以上のものだけを回し、最後のフェーズでは `medium` まで回す）を設定し `reifu gate approve` で承認します（未設定の場合は警告が出ますが、そのまま続行できます）。
 
 ## 1 フェーズを手動で実行する
 
