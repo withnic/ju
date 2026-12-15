@@ -375,3 +375,69 @@ textarea {
   color: var(--accent);
   font-weight: 600;
 }
+
+.glossary-list {
+  display: grid;
+  gap: 6px;
+  max-height: 360px;
+  overflow-y: auto;
+}
+
+.glossary-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+
+.glossary-row__name {
+  font-weight: 600;
+  margin-right: 4px;
+  word-break: break-word;
+}
+
+.glossary-row__spacer {
+  flex: 1;
+}
+
+.glossary-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.glossary-chip__remove {
+  appearance: none;
+  border: none;
+  background: none;
+  color: var(--muted);
+  cursor: pointer;
+  padding: 0 2px;
+  font-size: 12px;
+}
+
+.glossary-chip__remove:hover {
+  color: var(--danger);
+}
+
+.glossary-tag {
+  font-size: 11px;
+  color: var(--warning);
+}
+
+.glossary-warnings {
+  margin: 0;
+  padding-left: 18px;
+  font-size: 12px;
+  color: var(--warning);
+}
+
+.glossary-candidates h3 {
+  margin: 6px 0 2px;
+  font-size: 12px;
+  color: var(--muted);
+}

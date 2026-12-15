@@ -11,8 +11,8 @@ use ju_core::features::config::service::{
     resolve_mode_behavior, resolve_translation_target_lang, validate_config,
 };
 use ju_core::features::glossary::edit::{
-    add_app_to_mode, add_mode, add_term, alias_collisions, remove_alias, remove_app_from_mode,
-    remove_mode, remove_term, EditOutcome, GlossaryDocument,
+    add_app_to_mode, add_mode, add_term, alias_collisions, remember_recent_app, remove_alias,
+    remove_app_from_mode, remove_mode, remove_term, EditOutcome, GlossaryDocument,
 };
 use ju_core::features::glossary::model::VoiceGlossary;
 use ju_core::features::glossary::service::resolve_mode;
@@ -42,6 +42,15 @@ use crate::infra::whisper_engine::{ComputeBackend, WhisperEngine};
 
 /// Diagnostics summary for a glossary edit rejected by validation (the message itself is not kept).
 const GLOSSARY_EDIT_REJECTED_SUMMARY: &str = "validation error: glossary edit was rejected";
+/// Number of recently recorded foreground apps kept in memory as mode candidates.
+pub const MAX_RECENT_APPS: usize = 20;
+
+/// App-name candidates for glossary modes: recent recording targets and open windows.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppCandidates {
+    pub recent: Vec<String>,
+    pub windows: Vec<String>,
+}
 
 /// Observable runtime state machine of the [`Orchestrator`] (used by tray and status badge UI).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -123,6 +132,7 @@ pub struct Orchestrator {
     last_training_error: Mutex<Option<String>>,
     glossary_editor: GlossaryEditor,
     last_glossary_error: Mutex<Option<String>>,
+    recent_apps: Mutex<Vec<String>>,
 }
 
 impl Orchestrator {
@@ -169,6 +179,7 @@ impl Orchestrator {
             last_training_error: Mutex::new(None),
             glossary_editor,
             last_glossary_error: Mutex::new(None),
+            recent_apps: Mutex::new(Vec::new()),
         })
     }
 
@@ -569,6 +580,13 @@ impl Orchestrator {
             return Err(err);
         }
 
+        match self.recent_apps.lock() {
+            Ok(mut guard) => remember_recent_app(&mut guard, &active_app, MAX_RECENT_APPS),
+            Err(poisoned) => {
+                remember_recent_app(&mut poisoned.into_inner(), &active_app, MAX_RECENT_APPS)
+            }
+        }
+
         let started_at_ms = self.clock.now_ms();
         match self.active_session.lock() {
             Ok(mut guard) => {
@@ -925,6 +943,22 @@ impl Orchestrator {
             &self.clock.now_iso(),
             env!("CARGO_PKG_VERSION"),
         )
+    }
+
+    /// Returns foreground apps seen at recording start (newest first, in memory only).
+    pub fn recent_apps(&self) -> Vec<String> {
+        match self.recent_apps.lock() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+
+    /// Returns mode candidates; a failed window listing yields an empty `windows`.
+    pub fn app_candidates(&self) -> AppCandidates {
+        AppCandidates {
+            recent: self.recent_apps(),
+            windows: self.os_adapter.list_window_apps().unwrap_or_default(),
+        }
     }
 
     /// Returns the glossary editor (tests use it to inject a concurrent change).

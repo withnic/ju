@@ -7,6 +7,7 @@ use ju_core::features::config::model::{
 use ju_core::features::config::service::{
     resolve_badge_drag_position, validate_config, validate_path_lexical,
 };
+use ju_core::features::glossary::edit::{looks_like_display_name, EditOutcome};
 use ju_core::features::glossary::model::VoiceGlossary;
 use ju_core::features::routing::model::TargetOs;
 use ju_core::features::training::model::{StockedUtterance, TrainabilityIssue};
@@ -16,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, State, WebviewWindow};
 
 use crate::infra::audio_capture::AudioDeviceInfo;
-use crate::infra::orchestrator::{AppState, Orchestrator};
+use crate::infra::orchestrator::{AppCandidates, AppState, Orchestrator};
 use crate::infra::os_adapter::parse_hotkey_binding;
 use crate::infra::whisper_engine::ComputeBackend;
 use crate::presentation::badge::{
@@ -110,6 +111,53 @@ pub struct ExportResultView {
     pub train_count: usize,
     pub validation_count: usize,
     pub total_duration_ms: u64,
+}
+
+/// One glossary entry in the dictionary tab (entries sharing a `term` stay separate rows).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TermView {
+    pub term: String,
+    pub aliases: Vec<String>,
+    pub context_only: bool,
+}
+
+/// One app of a glossary mode; `maybe_unmatched` marks names ju may not match on Windows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModeAppView {
+    pub name: String,
+    pub maybe_unmatched: bool,
+}
+
+/// One glossary mode with its apps.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModeView {
+    pub name: String,
+    pub apps: Vec<ModeAppView>,
+}
+
+/// Result of a glossary save shown with `setFeedback`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EditResultView {
+    pub warnings: Vec<String>,
+    pub merged_into_existing: bool,
+}
+
+impl From<EditOutcome> for EditResultView {
+    fn from(outcome: EditOutcome) -> Self {
+        Self {
+            warnings: outcome.warnings,
+            merged_into_existing: outcome.merged_into_existing,
+        }
+    }
+}
+
+fn require_non_empty(value: &str, label: &str) -> JuResult<()> {
+    if value.trim().is_empty() {
+        return Err(JuError::ValidationError(format!(
+            "{label}を入力してください"
+        )));
+    }
+    Ok(())
 }
 
 const REASON_TOO_SHORT: &str = "短すぎます";
@@ -534,6 +582,138 @@ impl AppController {
         })
     }
 
+    /// Lists glossary entries in file order.
+    pub fn list_glossary_terms(&self) -> Vec<TermView> {
+        self.orchestrator
+            .glossary()
+            .terms
+            .into_iter()
+            .map(|t| TermView {
+                term: t.term,
+                aliases: t.aliases,
+                context_only: t.context_only,
+            })
+            .collect()
+    }
+
+    /// Lists glossary modes sorted by name.
+    pub fn list_glossary_modes(&self) -> Vec<ModeView> {
+        let windows = self.orchestrator.target_os() == TargetOs::Windows;
+        let mut modes: Vec<ModeView> = self
+            .orchestrator
+            .glossary()
+            .app_modes
+            .into_iter()
+            .map(|(name, apps)| ModeView {
+                name,
+                apps: apps
+                    .into_iter()
+                    .map(|app| ModeAppView {
+                        maybe_unmatched: windows && looks_like_display_name(&app),
+                        name: app,
+                    })
+                    .collect(),
+            })
+            .collect();
+        modes.sort_by(|a, b| a.name.cmp(&b.name));
+        modes
+    }
+
+    /// Returns notices for new aliases overlapping other terms (no write).
+    pub fn check_glossary_aliases(&self, term: &str, aliases: &[String]) -> JuResult<Vec<String>> {
+        if aliases.iter().all(|a| a.trim().is_empty()) {
+            return Ok(Vec::new());
+        }
+        Ok(self
+            .orchestrator
+            .check_alias_collisions(term, aliases)?
+            .into_iter()
+            .map(|(other, text)| {
+                format!(
+                    "『{text}』（語『{other}』）と一部が重なります。長い言葉の中でも置き換わります"
+                )
+            })
+            .collect())
+    }
+
+    /// Adds a term, or new aliases to an existing term.
+    pub fn add_glossary_term(
+        &self,
+        term: &str,
+        aliases: &[String],
+        context_only: bool,
+        note: &str,
+    ) -> JuResult<EditResultView> {
+        require_non_empty(term, "表記")?;
+        if aliases.is_empty() {
+            return Err(JuError::ValidationError(
+                "別名を 1 つ以上入力してください".to_string(),
+            ));
+        }
+        for alias in aliases {
+            require_non_empty(alias, "別名")?;
+        }
+        self.orchestrator
+            .add_glossary_term(term, aliases, context_only, note)
+            .map(EditResultView::from)
+    }
+
+    /// Removes every entry of `term`.
+    pub fn remove_glossary_term(&self, term: &str) -> JuResult<EditResultView> {
+        require_non_empty(term, "表記")?;
+        self.orchestrator
+            .remove_glossary_term(term)
+            .map(EditResultView::from)
+    }
+
+    /// Removes `alias` from the entries of `term`.
+    pub fn remove_glossary_alias(&self, term: &str, alias: &str) -> JuResult<EditResultView> {
+        require_non_empty(term, "表記")?;
+        require_non_empty(alias, "別名")?;
+        self.orchestrator
+            .remove_glossary_alias(term, alias)
+            .map(EditResultView::from)
+    }
+
+    /// Adds an empty mode.
+    pub fn add_glossary_mode(&self, name: &str) -> JuResult<EditResultView> {
+        require_non_empty(name, "モード名")?;
+        self.orchestrator
+            .add_glossary_mode(name)
+            .map(EditResultView::from)
+    }
+
+    /// Removes a mode (warns when a mode rule still uses the name).
+    pub fn remove_glossary_mode(&self, name: &str) -> JuResult<EditResultView> {
+        require_non_empty(name, "モード名")?;
+        self.orchestrator
+            .remove_glossary_mode(name)
+            .map(EditResultView::from)
+    }
+
+    /// Adds an app to a mode.
+    pub fn add_app_to_mode(&self, mode: &str, app: &str) -> JuResult<EditResultView> {
+        require_non_empty(mode, "モード名")?;
+        require_non_empty(app, "アプリ名")?;
+        self.orchestrator
+            .add_app_to_mode(mode, app)
+            .map(EditResultView::from)
+    }
+
+    /// Removes an app from a mode.
+    pub fn remove_app_from_mode(&self, mode: &str, app: &str) -> JuResult<EditResultView> {
+        require_non_empty(mode, "モード名")?;
+        require_non_empty(app, "アプリ名")?;
+        self.orchestrator
+            .remove_app_from_mode(mode, app)
+            .map(EditResultView::from)
+    }
+
+    /// Returns recent recording apps and apps with open windows.
+    pub fn get_app_candidates(&self) -> AppCandidates {
+        self.orchestrator.app_candidates()
+    }
+
     fn training_diagnostics_lines(&self) -> Vec<String> {
         let log_count = self
             .orchestrator
@@ -609,6 +789,11 @@ impl AppController {
         };
 
         let training_lines = self.training_diagnostics_lines();
+        let glossary_last_error = self
+            .orchestrator
+            .last_glossary_error()
+            .map(|msg| mask_sensitive_text(&msg, &self.home_dirs))
+            .unwrap_or_else(|| "none".to_string());
         [
             format!("app_version: {}", env!("CARGO_PKG_VERSION")),
             format!("target_os: {}", status.target_os),
@@ -634,6 +819,7 @@ impl AppController {
             format!("glossary_path: {glossary_path_masked}"),
             format!("glossary_terms: {}", glossary.terms.len()),
             format!("glossary_modes: {}", glossary.app_modes.len()),
+            format!("glossary_last_error: {glossary_last_error}"),
             format!("trigger_mode: {:?}", config.trigger_mode),
             format!("badge_position: {:?}", config.badge_position),
             format!("badge_drag_position: {:?}", config.badge_drag_position),
@@ -802,6 +988,113 @@ pub fn list_input_devices(
 #[tauri::command]
 pub fn get_glossary_summary(controller: State<'_, Arc<AppController>>) -> GlossarySummary {
     controller.get_glossary_summary()
+}
+
+#[tauri::command]
+pub fn list_glossary_terms(controller: State<'_, Arc<AppController>>) -> Vec<TermView> {
+    controller.list_glossary_terms()
+}
+
+#[tauri::command]
+pub fn list_glossary_modes(controller: State<'_, Arc<AppController>>) -> Vec<ModeView> {
+    controller.list_glossary_modes()
+}
+
+#[tauri::command]
+pub fn check_glossary_aliases(
+    controller: State<'_, Arc<AppController>>,
+    term: String,
+    aliases: Vec<String>,
+) -> Result<Vec<String>, String> {
+    controller
+        .check_glossary_aliases(&term, &aliases)
+        .map_err(|err| map_cmd_err(err, controller.home_dirs()))
+}
+
+#[tauri::command]
+pub fn add_glossary_term(
+    controller: State<'_, Arc<AppController>>,
+    term: String,
+    aliases: Vec<String>,
+    context_only: bool,
+    note: String,
+) -> Result<EditResultView, String> {
+    controller
+        .add_glossary_term(&term, &aliases, context_only, &note)
+        .map_err(|err| map_cmd_err(err, controller.home_dirs()))
+}
+
+#[tauri::command]
+pub fn remove_glossary_term(
+    controller: State<'_, Arc<AppController>>,
+    term: String,
+) -> Result<EditResultView, String> {
+    controller
+        .remove_glossary_term(&term)
+        .map_err(|err| map_cmd_err(err, controller.home_dirs()))
+}
+
+#[tauri::command]
+pub fn remove_glossary_alias(
+    controller: State<'_, Arc<AppController>>,
+    term: String,
+    alias: String,
+) -> Result<EditResultView, String> {
+    controller
+        .remove_glossary_alias(&term, &alias)
+        .map_err(|err| map_cmd_err(err, controller.home_dirs()))
+}
+
+#[tauri::command]
+pub fn add_glossary_mode(
+    controller: State<'_, Arc<AppController>>,
+    name: String,
+) -> Result<EditResultView, String> {
+    controller
+        .add_glossary_mode(&name)
+        .map_err(|err| map_cmd_err(err, controller.home_dirs()))
+}
+
+#[tauri::command]
+pub fn remove_glossary_mode(
+    controller: State<'_, Arc<AppController>>,
+    name: String,
+) -> Result<EditResultView, String> {
+    controller
+        .remove_glossary_mode(&name)
+        .map_err(|err| map_cmd_err(err, controller.home_dirs()))
+}
+
+#[tauri::command]
+pub fn add_app_to_mode(
+    controller: State<'_, Arc<AppController>>,
+    mode: String,
+    app: String,
+) -> Result<EditResultView, String> {
+    controller
+        .add_app_to_mode(&mode, &app)
+        .map_err(|err| map_cmd_err(err, controller.home_dirs()))
+}
+
+#[tauri::command]
+pub fn remove_app_from_mode(
+    controller: State<'_, Arc<AppController>>,
+    mode: String,
+    app: String,
+) -> Result<EditResultView, String> {
+    controller
+        .remove_app_from_mode(&mode, &app)
+        .map_err(|err| map_cmd_err(err, controller.home_dirs()))
+}
+
+#[tauri::command]
+pub async fn get_app_candidates(
+    controller: State<'_, Arc<AppController>>,
+) -> Result<AppCandidates, String> {
+    let worker = Arc::clone(&controller);
+    tauri::async_runtime::spawn_blocking(move || worker.get_app_candidates())
+        .await
+        .map_err(|err| format!("app candidate task failed: {err}"))
 }
 
 #[tauri::command]

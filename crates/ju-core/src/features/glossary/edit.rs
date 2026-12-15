@@ -599,6 +599,30 @@ pub fn looks_like_display_name(app: &str) -> bool {
     !app.trim().to_ascii_lowercase().ends_with(".exe")
 }
 
+/// Moves `app` to the front of `recent` (ASCII case-insensitive), keeping at most `max` names.
+pub fn remember_recent_app(recent: &mut Vec<String>, app: &str, max: usize) {
+    let app = app.trim();
+    if app.is_empty() {
+        return;
+    }
+    recent.retain(|known| !known.eq_ignore_ascii_case(app));
+    recent.insert(0, app.to_string());
+    recent.truncate(max);
+}
+
+/// Trims, drops empty names, de-duplicates and sorts app names ASCII case-insensitively.
+pub fn sort_unique_app_names(names: Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for name in names {
+        let name = name.trim();
+        if !name.is_empty() && !out.iter().any(|known| known.eq_ignore_ascii_case(name)) {
+            out.push(name.to_string());
+        }
+    }
+    out.sort_by_key(|name| name.to_ascii_lowercase());
+    out
+}
+
 /// Backup file name `voice-glossary-YYYYMMDD-HHMMSSZ.yaml` (`...Z-<seq>.yaml` when `seq > 0`).
 pub fn backup_file_name(now_ms: u64, seq: u32) -> String {
     let stamp = utc_compact_timestamp(now_ms);
@@ -955,6 +979,29 @@ mod tests {
         assert!(looks_like_display_name("Visual Studio Code"));
         assert!(!looks_like_display_name("Code.exe"));
         assert!(!looks_like_display_name(" WindowsTerminal.EXE "));
+    }
+
+    #[test]
+    fn recent_apps_newest_first_and_capped() {
+        let mut recent = Vec::new();
+        for app in ["a.exe", "b.exe", "", "  ", "A.EXE", "c.exe"] {
+            remember_recent_app(&mut recent, app, 3);
+        }
+        assert_eq!(recent, vec!["c.exe", "A.EXE", "b.exe"]);
+        remember_recent_app(&mut recent, "d.exe", 3);
+        assert_eq!(recent, vec!["d.exe", "c.exe", "A.EXE"]);
+    }
+
+    #[test]
+    fn window_app_names_sorted_unique() {
+        let names = ["b.exe", "Code.exe", " ", "code.EXE", "a.exe"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(
+            sort_unique_app_names(names),
+            vec!["a.exe", "b.exe", "Code.exe"]
+        );
     }
 
     #[test]

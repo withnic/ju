@@ -208,6 +208,60 @@
         </div>
 
         <div class="card">
+          <h2>語を追加</h2>
+          <div class="form-grid">
+            <label class="field">
+              <span>表記（正しい語）</span>
+              <input id="glossary-new-term" type="text" maxlength="100" />
+            </label>
+            <label class="field">
+              <span>別名（誤認識。1 行に 1 つ）</span>
+              <textarea id="glossary-new-aliases" rows="3"></textarea>
+            </label>
+            <label class="field checkbox-field">
+              <input id="glossary-new-context-only" type="checkbox" />
+              <span>文脈でのみ読み替える（自動で置き換えない）</span>
+            </label>
+            <label class="field">
+              <span>メモ（任意）</span>
+              <input id="glossary-new-note" type="text" maxlength="500" />
+            </label>
+            <p id="glossary-add-existing" class="hint"></p>
+            <ul id="glossary-add-warnings" class="glossary-warnings"></ul>
+            <div class="row">
+              <button id="glossary-add-btn" type="button" class="btn btn--primary">辞書に追加</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2>語の一覧</h2>
+          <div class="form-grid">
+            <input id="glossary-term-search" type="search" placeholder="表記・別名に含まれる文字で絞り込む" />
+            <div id="glossary-term-list" class="glossary-list"></div>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2>モードとアプリ</h2>
+          <div class="form-grid">
+            <div class="row">
+              <input id="glossary-new-mode" type="text" maxlength="100" placeholder="新しいモード名" />
+              <button id="glossary-add-mode-btn" type="button" class="btn">モードを追加</button>
+            </div>
+            <div class="row">
+              <select id="glossary-app-mode"></select>
+              <input id="glossary-app-name" type="text" maxlength="100" list="glossary-app-candidates" placeholder="アプリ名（例: Code.exe）" />
+              <datalist id="glossary-app-candidates"></datalist>
+              <button id="glossary-add-app-btn" type="button" class="btn">追加</button>
+              <button id="glossary-load-candidates-btn" type="button" class="btn">候補を読み込む</button>
+            </div>
+            <div id="glossary-candidates" class="glossary-candidates"></div>
+            <div id="glossary-mode-list" class="glossary-list"></div>
+          </div>
+        </div>
+
+        <div class="card">
           <h2>フィラー除外・クリップボード・WSL</h2>
           <div class="form-grid">
             <label class="field">

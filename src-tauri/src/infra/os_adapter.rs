@@ -129,6 +129,9 @@ pub trait OsAdapter: Send + Sync {
     /// Returns the executable or localized name of the current foreground application.
     fn active_app_name(&self) -> JuResult<String>;
 
+    /// Lists executable names of apps with visible top-level windows (sorted, unique).
+    fn list_window_apps(&self) -> JuResult<Vec<String>>;
+
     /// Verifies that the OS grants input/accessibility permissions required to paste.
     fn check_accessibility_permission(&self) -> JuResult<()>;
 
@@ -220,7 +223,7 @@ impl NativeOsAdapter {
 }
 
 #[cfg(target_os = "windows")]
-fn windows_foreground_app_name() -> JuResult<String> {
+fn windows_process_exe_name(pid: u32) -> JuResult<String> {
     use std::path::PathBuf;
     use windows::core::PWSTR;
     use windows::Win32::Foundation::{CloseHandle, MAX_PATH};
@@ -228,24 +231,11 @@ fn windows_foreground_app_name() -> JuResult<String> {
         OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
         PROCESS_QUERY_LIMITED_INFORMATION,
     };
-    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
-    // SAFETY: Win32 handles and buffers are checked for null/error and closed before returning.
+    // SAFETY: the process handle is checked for errors and closed before returning.
     unsafe {
-        let hwnd = GetForegroundWindow();
-        if hwnd.0.is_null() {
-            return Ok(String::new());
-        }
-
-        let mut pid: u32 = 0;
-        let _thread_id = GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        if pid == 0 {
-            return Ok(String::new());
-        }
-
-        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).map_err(|err| {
-            JuError::OutputError(format!("failed to open foreground process {pid}: {err}"))
-        })?;
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+            .map_err(|err| JuError::OutputError(format!("failed to open process {pid}: {err}")))?;
 
         let mut buf = vec![0u16; MAX_PATH as usize * 4];
         let mut len = buf.len() as u32;
@@ -258,19 +248,76 @@ fn windows_foreground_app_name() -> JuResult<String> {
         let _ = CloseHandle(handle);
 
         query_res.map_err(|err| {
-            JuError::OutputError(format!(
-                "failed to query foreground process image name: {err}"
-            ))
+            JuError::OutputError(format!("failed to query process image name: {err}"))
         })?;
 
         let full_path = String::from_utf16_lossy(&buf[..len as usize]);
-        let exe_name = PathBuf::from(full_path)
+        Ok(PathBuf::from(full_path)
             .file_name()
             .and_then(|name| name.to_str())
             .unwrap_or("")
-            .to_string();
-        Ok(exe_name)
+            .to_string())
     }
+}
+
+#[cfg(target_os = "windows")]
+fn windows_foreground_app_name() -> JuResult<String> {
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+
+    // SAFETY: the window handle is checked for null before use.
+    let pid = unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.0.is_null() {
+            return Ok(String::new());
+        }
+        let mut pid: u32 = 0;
+        let _thread_id = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        pid
+    };
+    if pid == 0 {
+        return Ok(String::new());
+    }
+    windows_process_exe_name(pid)
+}
+
+#[cfg(target_os = "windows")]
+fn windows_list_window_apps() -> JuResult<Vec<String>> {
+    use windows::Win32::Foundation::{BOOL, HWND, LPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowLongW, GetWindowTextLengthW, GetWindowThreadProcessId,
+        IsWindowVisible, GWL_EXSTYLE, WS_EX_TOOLWINDOW,
+    };
+
+    unsafe extern "system" fn collect(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        // SAFETY: `lparam` is the `&mut Vec<u32>` passed to `EnumWindows` below, alive for the call.
+        let pids = unsafe { &mut *(lparam.0 as *mut Vec<u32>) };
+        // SAFETY: `hwnd` comes from `EnumWindows` and is only queried, never stored.
+        unsafe {
+            let tool_window = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW.0 != 0;
+            if IsWindowVisible(hwnd).as_bool() && GetWindowTextLengthW(hwnd) > 0 && !tool_window {
+                let mut pid: u32 = 0;
+                let _thread_id = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+                if pid != 0 && !pids.contains(&pid) {
+                    pids.push(pid);
+                }
+            }
+        }
+        BOOL(1)
+    }
+
+    let mut pids: Vec<u32> = Vec::new();
+    // SAFETY: the callback only touches `pids` through `lparam` while `EnumWindows` runs.
+    unsafe {
+        EnumWindows(Some(collect), LPARAM(&mut pids as *mut Vec<u32> as isize))
+            .map_err(|err| JuError::OutputError(format!("failed to enumerate windows: {err}")))?;
+    }
+    let names = pids
+        .into_iter()
+        .filter_map(|pid| windows_process_exe_name(pid).ok())
+        .collect();
+    Ok(ju_core::features::glossary::edit::sort_unique_app_names(
+        names,
+    ))
 }
 
 #[cfg(target_os = "windows")]
@@ -427,6 +474,17 @@ impl OsAdapter for NativeOsAdapter {
         #[cfg(not(any(target_os = "windows", target_os = "macos")))]
         {
             Ok(String::new())
+        }
+    }
+
+    fn list_window_apps(&self) -> JuResult<Vec<String>> {
+        #[cfg(target_os = "windows")]
+        {
+            windows_list_window_apps()
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            Ok(Vec::new())
         }
     }
 
@@ -1013,6 +1071,7 @@ pub struct MockOsAdapter {
     sent_shortcuts: Mutex<Vec<PasteShortcut>>,
     startup_calls: Mutex<Vec<(bool, String)>>,
     fail_on_active_app: Mutex<Option<String>>,
+    window_apps: Mutex<Vec<String>>,
 }
 
 impl MockOsAdapter {
@@ -1026,6 +1085,15 @@ impl MockOsAdapter {
             sent_shortcuts: Mutex::new(Vec::new()),
             startup_calls: Mutex::new(Vec::new()),
             fail_on_active_app: Mutex::new(None),
+            window_apps: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Sets the apps returned by `list_window_apps`.
+    pub fn set_window_apps(&self, apps: Vec<String>) {
+        match self.window_apps.lock() {
+            Ok(mut guard) => *guard = apps,
+            Err(poisoned) => *poisoned.into_inner() = apps,
         }
     }
 
@@ -1109,6 +1177,13 @@ impl OsAdapter for MockOsAdapter {
         }
 
         Ok(match self.active_app.lock() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        })
+    }
+
+    fn list_window_apps(&self) -> JuResult<Vec<String>> {
+        Ok(match self.window_apps.lock() {
             Ok(guard) => guard.clone(),
             Err(poisoned) => poisoned.into_inner().clone(),
         })

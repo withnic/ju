@@ -140,6 +140,10 @@
     initialized: false,
     trainingLoadSeq: 0,
     trainingDrafts: { log: {}, stock: {} },
+    glossaryTerms: [],
+    glossaryModes: [],
+    glossaryCheckTimer: null,
+    glossaryCheckSeq: 0,
   };
 
   function getTauri() {
@@ -192,6 +196,8 @@
       void loadTraining();
     } else if (tabName === "diagnostics") {
       void loadDiagnostics();
+    } else if (tabName === "glossary-output") {
+      void loadGlossaryLists();
     }
   }
 
@@ -677,6 +683,342 @@
       renderGlossarySummary(summary);
     } catch (err) {
       setFeedback("辞書情報取得失敗: " + String(err), true);
+    }
+    await loadGlossaryLists();
+  }
+
+  const GLOSSARY_CHECK_DELAY_MS = 300;
+  const UNMATCHED_APP_HINT = "実行ファイル名（.exe）ではないため、Windows では一致しないかもしれません";
+
+  async function loadGlossaryLists() {
+    try {
+      const [terms, modes] = await Promise.all([
+        invoke("list_glossary_terms"),
+        invoke("list_glossary_modes"),
+      ]);
+      state.glossaryTerms = terms || [];
+      state.glossaryModes = modes || [];
+    } catch (err) {
+      setFeedback("辞書の一覧取得失敗: " + String(err), true);
+    }
+    renderGlossaryTerms();
+    renderGlossaryModes();
+    updateGlossaryExistingHint();
+  }
+
+  function formatEditResult(successText, result) {
+    const warnings = (result && result.warnings) || [];
+    return warnings.length > 0 ? successText + "（注意: " + warnings.join(" / ") + "）" : successText;
+  }
+
+  // Runs a glossary save, reports it with setFeedback, then reloads the summary and lists.
+  async function runGlossaryAction(btn, action, successText) {
+    if (btn) btn.disabled = true;
+    let ok = false;
+    try {
+      const result = await action();
+      setFeedback(formatEditResult(successText, result), false);
+      ok = true;
+    } catch (err) {
+      setFeedback("辞書の保存失敗: " + String(err), true);
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+    await loadGlossarySummary();
+    return ok;
+  }
+
+  function createRemoveMark(label, onClick) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "glossary-chip__remove";
+    btn.textContent = "×";
+    btn.title = label;
+    btn.setAttribute("aria-label", label);
+    btn.addEventListener("click", onClick);
+    return btn;
+  }
+
+  function createGlossaryChip(text, removeLabel, onRemove) {
+    const chip = document.createElement("span");
+    chip.className = "chip glossary-chip";
+    const label = document.createElement("span");
+    label.textContent = text;
+    chip.appendChild(label);
+    chip.appendChild(createRemoveMark(removeLabel, onRemove));
+    return chip;
+  }
+
+  function sameTermCount(term) {
+    return state.glossaryTerms.filter(function (t) { return t.term === term; }).length;
+  }
+
+  function renderGlossaryTerms() {
+    const listEl = document.getElementById("glossary-term-list");
+    const searchEl = document.getElementById("glossary-term-search");
+    if (!listEl) return;
+    clearChildren(listEl);
+    const query = searchEl ? searchEl.value.trim().toLowerCase() : "";
+    const shown = state.glossaryTerms.filter(function (t) {
+      if (!query) return true;
+      return [t.term].concat(t.aliases || []).some(function (text) {
+        return String(text).toLowerCase().indexOf(query) >= 0;
+      });
+    });
+    if (shown.length === 0) {
+      appendHint(listEl, state.glossaryTerms.length === 0 ? "語がありません" : "一致する語がありません");
+      return;
+    }
+    shown.forEach(function (t) {
+      const row = document.createElement("div");
+      row.className = "glossary-row";
+      const name = document.createElement("span");
+      name.className = "glossary-row__name";
+      name.textContent = t.term;
+      row.appendChild(name);
+      if (t.context_only) {
+        const tag = document.createElement("span");
+        tag.className = "glossary-tag";
+        tag.textContent = "文脈のみ";
+        row.appendChild(tag);
+      }
+      (t.aliases || []).forEach(function (alias) {
+        row.appendChild(
+          createGlossaryChip(alias, "別名「" + alias + "」を削除", function () {
+            if (!window.confirm("「" + t.term + "」の別名「" + alias + "」を削除します。よろしいですか？")) return;
+            void runGlossaryAction(null, function () {
+              return invoke("remove_glossary_alias", { term: t.term, alias: alias });
+            }, "別名を削除しました");
+          })
+        );
+      });
+      const spacer = document.createElement("span");
+      spacer.className = "glossary-row__spacer";
+      row.appendChild(spacer);
+      row.appendChild(
+        createButton("語を削除", "btn btn--danger", function (event) {
+          const count = sameTermCount(t.term);
+          const message =
+            count > 1
+              ? "「" + t.term + "」を削除します。同じ表記の " + String(count) + " 件をすべて消します。よろしいですか？"
+              : "「" + t.term + "」を削除します。よろしいですか？";
+          if (!window.confirm(message)) return;
+          void runGlossaryAction(event.currentTarget, function () {
+            return invoke("remove_glossary_term", { term: t.term });
+          }, "語を削除しました");
+        })
+      );
+      listEl.appendChild(row);
+    });
+  }
+
+  function renderGlossaryModes() {
+    const listEl = document.getElementById("glossary-mode-list");
+    const selectEl = document.getElementById("glossary-app-mode");
+    if (selectEl) {
+      const previous = selectEl.value;
+      clearChildren(selectEl);
+      state.glossaryModes.forEach(function (m) {
+        const opt = document.createElement("option");
+        opt.value = m.name;
+        opt.textContent = m.name;
+        selectEl.appendChild(opt);
+      });
+      if (state.glossaryModes.some(function (m) { return m.name === previous; })) {
+        selectEl.value = previous;
+      }
+    }
+    if (!listEl) return;
+    clearChildren(listEl);
+    if (state.glossaryModes.length === 0) {
+      appendHint(listEl, "モードがありません");
+      return;
+    }
+    state.glossaryModes.forEach(function (m) {
+      const row = document.createElement("div");
+      row.className = "glossary-row";
+      const name = document.createElement("span");
+      name.className = "glossary-row__name";
+      name.textContent = m.name;
+      row.appendChild(name);
+      (m.apps || []).forEach(function (app) {
+        const chip = createGlossaryChip(app.name, "アプリ「" + app.name + "」を外す", function () {
+          if (!window.confirm("モード「" + m.name + "」からアプリ「" + app.name + "」を外します。よろしいですか？")) return;
+          void runGlossaryAction(null, function () {
+            return invoke("remove_app_from_mode", { mode: m.name, app: app.name });
+          }, "アプリを外しました");
+        });
+        if (app.maybe_unmatched) {
+          const mark = document.createElement("span");
+          mark.className = "glossary-tag";
+          mark.textContent = "※";
+          chip.title = UNMATCHED_APP_HINT;
+          chip.insertBefore(mark, chip.firstChild);
+        }
+        row.appendChild(chip);
+      });
+      const spacer = document.createElement("span");
+      spacer.className = "glossary-row__spacer";
+      row.appendChild(spacer);
+      row.appendChild(
+        createButton("モードを削除", "btn btn--danger", function (event) {
+          if (!window.confirm("モード「" + m.name + "」を削除します。よろしいですか？")) return;
+          void runGlossaryAction(event.currentTarget, function () {
+            return invoke("remove_glossary_mode", { name: m.name });
+          }, "モードを削除しました");
+        })
+      );
+      listEl.appendChild(row);
+    });
+  }
+
+  function readNewTermInput() {
+    return {
+      term: document.getElementById("glossary-new-term").value.trim(),
+      aliases: splitLines(document.getElementById("glossary-new-aliases").value),
+      contextOnly: document.getElementById("glossary-new-context-only").checked,
+      note: document.getElementById("glossary-new-note").value.trim(),
+    };
+  }
+
+  function updateGlossaryExistingHint() {
+    const el = document.getElementById("glossary-add-existing");
+    const termEl = document.getElementById("glossary-new-term");
+    if (!el || !termEl) return;
+    const term = termEl.value.trim();
+    el.textContent = term && sameTermCount(term) > 0 ? "既存の語に別名を足します" : "";
+  }
+
+  function renderAliasWarnings(warnings) {
+    const el = document.getElementById("glossary-add-warnings");
+    if (!el) return;
+    clearChildren(el);
+    (warnings || []).forEach(function (text) {
+      const li = document.createElement("li");
+      li.textContent = text;
+      el.appendChild(li);
+    });
+  }
+
+  async function checkNewAliases() {
+    const input = readNewTermInput();
+    const seq = ++state.glossaryCheckSeq;
+    if (input.aliases.length === 0) {
+      renderAliasWarnings([]);
+      return;
+    }
+    let warnings = [];
+    try {
+      warnings = await invoke("check_glossary_aliases", { term: input.term, aliases: input.aliases });
+    } catch (_err) {
+      warnings = [];
+    }
+    if (seq === state.glossaryCheckSeq) renderAliasWarnings(warnings);
+  }
+
+  function scheduleAliasCheck() {
+    updateGlossaryExistingHint();
+    if (state.glossaryCheckTimer) clearTimeout(state.glossaryCheckTimer);
+    state.glossaryCheckTimer = setTimeout(function () {
+      state.glossaryCheckTimer = null;
+      void checkNewAliases();
+    }, GLOSSARY_CHECK_DELAY_MS);
+  }
+
+  async function handleAddGlossaryTerm(event) {
+    const input = readNewTermInput();
+    if (!input.term || input.aliases.length === 0) {
+      setFeedback("表記と別名を入力してください", true);
+      return;
+    }
+    const ok = await runGlossaryAction(event.currentTarget, function () {
+      return invoke("add_glossary_term", {
+        term: input.term,
+        aliases: input.aliases,
+        contextOnly: input.contextOnly,
+        note: input.note,
+      });
+    }, "辞書に追加しました");
+    if (ok) {
+      ["glossary-new-term", "glossary-new-aliases", "glossary-new-note"].forEach(function (id) {
+        document.getElementById(id).value = "";
+      });
+      document.getElementById("glossary-new-context-only").checked = false;
+      renderAliasWarnings([]);
+      updateGlossaryExistingHint();
+    }
+  }
+
+  async function handleAddGlossaryMode(event) {
+    const input = document.getElementById("glossary-new-mode");
+    const name = input.value.trim();
+    if (!name) {
+      setFeedback("モード名を入力してください", true);
+      return;
+    }
+    const ok = await runGlossaryAction(event.currentTarget, function () {
+      return invoke("add_glossary_mode", { name: name });
+    }, "モードを追加しました");
+    if (ok) {
+      input.value = "";
+      document.getElementById("glossary-app-mode").value = name;
+    }
+  }
+
+  async function handleAddAppToMode(event) {
+    const mode = document.getElementById("glossary-app-mode").value;
+    const appInput = document.getElementById("glossary-app-name");
+    const app = appInput.value.trim();
+    if (!mode || !app) {
+      setFeedback("モードとアプリ名を選んでください", true);
+      return;
+    }
+    const ok = await runGlossaryAction(event.currentTarget, function () {
+      return invoke("add_app_to_mode", { mode: mode, app: app });
+    }, "アプリを追加しました");
+    if (ok) appInput.value = "";
+  }
+
+  function appendCandidateGroup(container, datalist, heading, names) {
+    const h = document.createElement("h3");
+    h.textContent = heading;
+    container.appendChild(h);
+    const list = document.createElement("ul");
+    list.className = "chip-list";
+    if (names.length === 0) {
+      appendHint(container, "ありません");
+    }
+    names.forEach(function (name) {
+      const li = document.createElement("li");
+      li.appendChild(
+        createButton(name, "chip", function () {
+          document.getElementById("glossary-app-name").value = name;
+        })
+      );
+      list.appendChild(li);
+      const opt = document.createElement("option");
+      opt.value = name;
+      opt.label = heading;
+      datalist.appendChild(opt);
+    });
+    container.appendChild(list);
+  }
+
+  async function handleLoadAppCandidates(event) {
+    const btn = event.currentTarget;
+    const container = document.getElementById("glossary-candidates");
+    const datalist = document.getElementById("glossary-app-candidates");
+    btn.disabled = true;
+    try {
+      const candidates = await invoke("get_app_candidates");
+      clearChildren(container);
+      clearChildren(datalist);
+      appendCandidateGroup(container, datalist, "最近使ったアプリ", candidates.recent || []);
+      appendCandidateGroup(container, datalist, "開いているウィンドウ", candidates.windows || []);
+    } catch (err) {
+      setFeedback("候補の取得失敗: " + String(err), true);
+    } finally {
+      btn.disabled = false;
     }
   }
 
@@ -1722,6 +2064,16 @@
     document.getElementById("export-training-btn").addEventListener("click", function () {
       void handleExportTraining();
     });
+    ["glossary-new-term", "glossary-new-aliases"].forEach(function (id) {
+      document.getElementById(id).addEventListener("input", scheduleAliasCheck);
+    });
+    document.getElementById("glossary-add-btn").addEventListener("click", handleAddGlossaryTerm);
+    document.getElementById("glossary-term-search").addEventListener("input", renderGlossaryTerms);
+    document.getElementById("glossary-add-mode-btn").addEventListener("click", handleAddGlossaryMode);
+    document.getElementById("glossary-add-app-btn").addEventListener("click", handleAddAppToMode);
+    document
+      .getElementById("glossary-load-candidates-btn")
+      .addEventListener("click", handleLoadAppCandidates);
     document.getElementById("refresh-diagnostics-btn").addEventListener("click", function () {
       void loadDiagnostics();
     });

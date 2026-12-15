@@ -34,6 +34,11 @@ use crate::presentation::badge::{
     sync_badge_size, BadgeMoveTracker, BadgeSizeState, BADGE_MOVED_EVENT, BADGE_MOVE_SAVE_DELAY,
 };
 use crate::presentation::commands::{
+    add_app_to_mode, add_glossary_mode, add_glossary_term, check_glossary_aliases,
+    get_app_candidates, list_glossary_modes, list_glossary_terms, remove_app_from_mode,
+    remove_glossary_alias, remove_glossary_mode, remove_glossary_term,
+};
+use crate::presentation::commands::{
     clear_training_log, delete_training_stock, emit_status_events, export_training_data,
     get_config, get_diagnostics, get_glossary_summary, get_history, get_status, get_training_log,
     get_training_summary, list_input_devices, list_training_stock, pick_export_dir,
@@ -431,7 +436,18 @@ pub fn run() -> JuResult<()> {
             delete_training_stock,
             get_training_summary,
             pick_export_dir,
-            export_training_data
+            export_training_data,
+            list_glossary_terms,
+            list_glossary_modes,
+            check_glossary_aliases,
+            add_glossary_term,
+            remove_glossary_term,
+            remove_glossary_alias,
+            add_glossary_mode,
+            remove_glossary_mode,
+            add_app_to_mode,
+            remove_app_from_mode,
+            get_app_candidates
         ]);
 
     let app = builder
