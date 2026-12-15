@@ -311,6 +311,25 @@ fn empty_after_filler_removal_skips_translation() {
 }
 
 #[test]
+fn punctuation_only_and_whisper_hallucination_skip_translation() {
+    for raw_text in ["。。。", "ご視聴ありがとうございました。"] {
+        let h = build(raw_text, true, "Code.exe", None);
+        let outcome = run_once(&h).expect("run");
+        assert_eq!(
+            outcome,
+            PipelineRunOutcome::Skipped(OrchestratorSkipReason::Pipeline(
+                SkipReason::EmptyAfterProcessing
+            )),
+            "expected skip for {raw_text:?}"
+        );
+        assert!(h.translation.lock().unwrap().recorded_requests().is_empty());
+        assert!(h.os.sent_shortcuts().is_empty());
+        assert!(h.orchestrator.history().unwrap().is_empty());
+        assert_eq!(h.orchestrator.state(), AppState::Idle);
+    }
+}
+
+#[test]
 fn empty_translation_result_is_skipped_without_output() {
     let h = build("ラスト", true, "Code.exe", None);
     h.translation.lock().unwrap().set_response("   ");

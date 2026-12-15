@@ -175,12 +175,61 @@ pub fn format_language_output(
     }
 }
 
+const WHISPER_HALLUCINATION_PHRASES: &[&str] = &[
+    "ご視聴ありがとうございました",
+    "ご視聴ありがとうございます",
+    "ご視聴いただきありがとうございました",
+    "ご視聴いただきありがとうございます",
+    "最後までご視聴ありがとうございました",
+    "最後までご視聴いただきありがとうございました",
+    "チャンネル登録よろしくお願いします",
+    "チャンネル登録お願いします",
+    "高評価とチャンネル登録よろしくお願いします",
+    "ご清聴ありがとうございました",
+    "字幕は自動生成されています",
+    "字幕を作成しました",
+    "thank you for watching",
+    "thanks for watching",
+    "please subscribe",
+    "[blank_audio]",
+    "(音楽)",
+    "（音楽）",
+    "[音楽]",
+    "(無音)",
+    "（無音）",
+    "[無音]",
+    "(拍手)",
+    "（拍手）",
+    "[拍手]",
+    "[music]",
+    "(music)",
+    "[silence]",
+    "(silence)",
+];
+
+fn is_hallucination_trim_char(ch: char) -> bool {
+    ch.is_whitespace()
+        || matches!(
+            ch,
+            '。' | '、' | '.' | ',' | '!' | '?' | '！' | '？' | '…' | '♪'
+        )
+}
+
+/// Returns `true` when `text` exactly matches a known Whisper silence hallucination.
+pub fn is_whisper_hallucination(text: &str) -> bool {
+    let normalized = text
+        .trim_matches(is_hallucination_trim_char)
+        .to_ascii_lowercase();
+    !normalized.is_empty() && WHISPER_HALLUCINATION_PHRASES.contains(&normalized.as_str())
+}
+
+/// Returns `true` when `text` contains no alphanumeric characters.
+pub fn is_punctuation_or_symbols_only(text: &str) -> bool {
+    !text.chars().any(char::is_alphanumeric)
+}
+
 /// Prepares Japanese transcription text for output and translation.
-///
-/// Applies, in order: filler removal (when `behavior.remove_fillers`), glossary
-/// alias replacement for `matched_mode`, trailing period stripping (when
-/// `behavior.strip_trailing_period`), and a final trim. Returns an empty string
-/// when nothing meaningful remains.
+/// Returns an empty string for silence hallucinations, fillers-only, or symbols-only text.
 pub fn prepare_japanese_text(
     raw_text: &str,
     config: &AppConfig,
@@ -188,7 +237,12 @@ pub fn prepare_japanese_text(
     glossary: &VoiceGlossary,
     matched_mode: Option<&str>,
 ) -> String {
-    let mut ja = raw_text.trim().to_string();
+    let trimmed = raw_text.trim();
+    if trimmed.is_empty() || is_whisper_hallucination(trimmed) {
+        return String::new();
+    }
+
+    let mut ja = trimmed.to_string();
     if behavior.remove_fillers {
         ja = remove_fillers(&ja, &config.filler_words);
     }
@@ -196,7 +250,11 @@ pub fn prepare_japanese_text(
     if behavior.strip_trailing_period {
         ja = strip_trailing_period(&ja);
     }
-    ja.trim().to_string()
+    let ja = ja.trim().to_string();
+    if ja.is_empty() || is_punctuation_or_symbols_only(&ja) {
+        return String::new();
+    }
+    ja
 }
 
 /// Runs the end-to-end Core post-processing pipeline on raw transcription output.
@@ -513,5 +571,77 @@ terms:
             ),
             "Keep literal {ja} token / 日本語テキスト"
         );
+    }
+
+    #[test]
+    fn skips_whisper_hallucinations_and_preserves_ordinary_speech() {
+        let glossary = VoiceGlossary::default();
+        let config = AppConfig::default();
+        let behavior = ModeBehavior::default();
+
+        for hallucination in [
+            "ご視聴ありがとうございました",
+            "  ご視聴ありがとうございました。 ",
+            "チャンネル登録よろしくお願いします！",
+            "Thank you for watching!",
+            "THANKS FOR WATCHING...",
+            "[BLANK_AUDIO]",
+            "（音楽）",
+            "♪ [music] ♪",
+        ] {
+            assert!(
+                is_whisper_hallucination(hallucination),
+                "expected hallucination: {hallucination:?}"
+            );
+            assert_eq!(
+                prepare_japanese_text(hallucination, &config, &behavior, &glossary, None),
+                ""
+            );
+        }
+
+        for ordinary in [
+            "ありがとうございました",
+            "おやすみなさい",
+            "ご視聴ありがとうございましたと言った",
+        ] {
+            assert!(
+                !is_whisper_hallucination(ordinary),
+                "unexpected hallucination match: {ordinary:?}"
+            );
+            assert_eq!(
+                prepare_japanese_text(ordinary, &config, &behavior, &glossary, None),
+                ordinary
+            );
+        }
+    }
+
+    #[test]
+    fn skips_punctuation_and_symbols_only_while_keeping_alphanumeric_text() {
+        let glossary = VoiceGlossary::default();
+        let config = AppConfig::default();
+        let behavior = ModeBehavior::default();
+
+        for symbols in ["。", "...", "？！", "♪", "「」", "   "] {
+            assert!(
+                is_punctuation_or_symbols_only(symbols),
+                "expected symbols-only: {symbols:?}"
+            );
+            assert_eq!(
+                prepare_japanese_text(symbols, &config, &behavior, &glossary, None),
+                ""
+            );
+        }
+
+        for meaningful in ["か", "1", "OK"] {
+            assert!(
+                !is_punctuation_or_symbols_only(meaningful),
+                "unexpected symbols-only match: {meaningful:?}"
+            );
+            assert_eq!(
+                prepare_japanese_text(meaningful, &config, &behavior, &glossary, None),
+                meaningful
+            );
+        }
+        assert!(!is_punctuation_or_symbols_only("あ"));
     }
 }
