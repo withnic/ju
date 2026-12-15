@@ -30,6 +30,30 @@ const MANIFEST_FILE: &str = "ju_manifest.jsonl";
 const EMPTY_JSON_ARRAY: &str = "[]\n";
 const VERBATIM_UNC_PREFIX: &str = r"\\?\UNC\";
 const VERBATIM_PREFIX: &str = r"\\?\";
+/// Upper bound for a WAV sent to the UI for playback: a 30 s 16 kHz mono PCM16 clip plus headroom.
+pub const MAX_PLAYBACK_WAV_BYTES: u64 = 2 * 1024 * 1024;
+const WAV_HEADER_MIN_BYTES: usize = 12;
+const RIFF_MAGIC: &[u8; 4] = b"RIFF";
+const WAVE_MAGIC: &[u8; 4] = b"WAVE";
+const WAVE_MAGIC_OFFSET: usize = 8;
+
+/// Which managed folder a playback request reads from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AudioSource {
+    /// `utterance_log/audio/`
+    Log,
+    /// `training_stock/audio/`
+    Stock,
+}
+
+impl AudioSource {
+    fn dir(self) -> &'static str {
+        match self {
+            Self::Log => LOG_DIR,
+            Self::Stock => STOCK_DIR,
+        }
+    }
+}
 
 /// Outcome of [`TrainingStore::export`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -366,6 +390,43 @@ impl TrainingStore {
             return Err(err);
         }
         Ok(item)
+    }
+
+    /// Reads `<source>/audio/<id>.wav` for playback, rejecting missing, oversized or non-WAV files.
+    pub fn read_audio(&self, source: AudioSource, id: &str) -> JuResult<Vec<u8>> {
+        validate_utterance_id(id)?;
+        let _guard = self.guard();
+        let candidate = self
+            .base_dir
+            .join(rel(&[source.dir(), AUDIO_DIR, &wav_name(id)]));
+        match std::fs::symlink_metadata(&candidate) {
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                return Err(JuError::ValidationError("音声がありません".to_string()));
+            }
+            Err(err) => return Err(io_error("failed to inspect audio", err)),
+            Ok(_) => {}
+        }
+        let validated =
+            validate_existing_file_within_base(&self.base_dir, path_str(&candidate)?, "audio")?;
+        let len = std::fs::metadata(&validated)
+            .map_err(|err| io_error("failed to inspect audio", err))?
+            .len();
+        if len > MAX_PLAYBACK_WAV_BYTES {
+            return Err(JuError::ValidationError(format!(
+                "audio is too large to play ({len} bytes, limit {MAX_PLAYBACK_WAV_BYTES})"
+            )));
+        }
+        let bytes =
+            std::fs::read(&validated).map_err(|err| io_error("failed to read audio", err))?;
+        let is_wav = bytes.len() >= WAV_HEADER_MIN_BYTES
+            && bytes.starts_with(RIFF_MAGIC)
+            && &bytes[WAVE_MAGIC_OFFSET..WAV_HEADER_MIN_BYTES] == WAVE_MAGIC;
+        if !is_wav {
+            return Err(JuError::ValidationError(
+                "audio is not a WAV file".to_string(),
+            ));
+        }
+        Ok(bytes)
     }
 
     /// Returns the stock (newest first).

@@ -2,6 +2,7 @@
 //! PLaMo translation engine, OS integration, HTTP client, and pipeline orchestrator).
 
 pub mod audio_capture;
+pub mod audio_playback;
 pub mod glossary_editor;
 pub mod glossary_watcher;
 pub mod http_client;

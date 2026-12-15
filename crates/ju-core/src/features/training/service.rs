@@ -26,11 +26,15 @@ const EXPORT_DIR_PREFIX: &str = "ju-dataset-";
 const METADATA_CSV_HEADER: &str = "file_name,transcription,split";
 
 const WAV_HEADER_LEN: usize = 44;
+const WAV_RIFF_HEADER_LEN: usize = 12;
+const WAV_CHUNK_HEADER_LEN: usize = 8;
+const WAV_FMT_MIN_LEN: usize = 16;
 const WAV_FMT_CHUNK_LEN: u32 = 16;
 const WAV_FORMAT_PCM: u16 = 1;
 const WAV_CHANNELS: u16 = 1;
 const WAV_BITS_PER_SAMPLE: u16 = 16;
 const WAV_BYTES_PER_SAMPLE: u32 = 2;
+const PCM16_SCALE: f32 = 32_768.0;
 /// Bytes of the RIFF chunk counted before the `data` payload (header minus `RIFF` + size).
 const WAV_RIFF_OVERHEAD: u32 = 36;
 
@@ -136,6 +140,95 @@ pub fn encode_wav_pcm16_mono(samples: &[i16], sample_rate: u32) -> Vec<u8> {
         out.extend_from_slice(&sample.to_le_bytes());
     }
     out
+}
+
+fn read_u16_le(bytes: &[u8], offset: usize) -> JuResult<u16> {
+    let slice = bytes
+        .get(offset..offset + 2)
+        .ok_or_else(|| JuError::ValidationError("unexpected end of WAV header".to_string()))?;
+    Ok(u16::from_le_bytes([slice[0], slice[1]]))
+}
+
+fn read_u32_le(bytes: &[u8], offset: usize) -> JuResult<u32> {
+    let slice = bytes
+        .get(offset..offset + 4)
+        .ok_or_else(|| JuError::ValidationError("unexpected end of WAV header".to_string()))?;
+    Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+/// Decodes a 16-bit PCM RIFF/WAVE file into normalized mono `f32` samples and sample rate.
+pub fn decode_wav_pcm16_mono(bytes: &[u8]) -> JuResult<(Vec<f32>, u32)> {
+    if bytes.len() < WAV_RIFF_HEADER_LEN || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return Err(JuError::ValidationError(
+            "audio is not a valid RIFF/WAVE file".to_string(),
+        ));
+    }
+
+    let mut fmt_info: Option<(u16, u32)> = None;
+    let mut data_slice: Option<&[u8]> = None;
+    let mut offset = WAV_RIFF_HEADER_LEN;
+
+    while offset + WAV_CHUNK_HEADER_LEN <= bytes.len() {
+        let chunk_id = &bytes[offset..offset + 4];
+        let chunk_size = usize::try_from(read_u32_le(bytes, offset + 4)?).unwrap_or(usize::MAX);
+        let payload_start = offset + WAV_CHUNK_HEADER_LEN;
+        let payload_end = payload_start.saturating_add(chunk_size).min(bytes.len());
+        let payload = &bytes[payload_start..payload_end];
+
+        if chunk_id == b"fmt " {
+            if payload.len() < WAV_FMT_MIN_LEN {
+                return Err(JuError::ValidationError(
+                    "WAV fmt chunk is truncated".to_string(),
+                ));
+            }
+            let audio_format = read_u16_le(payload, 0)?;
+            let channels = read_u16_le(payload, 2)?;
+            let sample_rate = read_u32_le(payload, 4)?;
+            let bits_per_sample = read_u16_le(payload, 14)?;
+            if audio_format != WAV_FORMAT_PCM || bits_per_sample != WAV_BITS_PER_SAMPLE {
+                return Err(JuError::ValidationError(
+                    "unsupported WAV format: expected 16-bit PCM".to_string(),
+                ));
+            }
+            if channels == 0 || sample_rate == 0 {
+                return Err(JuError::ValidationError(
+                    "WAV header has invalid channels or sample rate".to_string(),
+                ));
+            }
+            fmt_info = Some((channels, sample_rate));
+        } else if chunk_id == b"data" {
+            data_slice = Some(payload);
+        }
+
+        // RIFF chunks are padded to an even byte boundary.
+        let padded_size = chunk_size.saturating_add(chunk_size & 1);
+        offset = payload_start.saturating_add(padded_size);
+    }
+
+    let (channels, sample_rate) = fmt_info
+        .ok_or_else(|| JuError::ValidationError("WAV file is missing fmt chunk".to_string()))?;
+    let data = data_slice
+        .ok_or_else(|| JuError::ValidationError("WAV file is missing data chunk".to_string()))?;
+    let frame_bytes = usize::from(channels) * usize::from(WAV_BYTES_PER_SAMPLE as u16);
+    if data.is_empty() || !data.len().is_multiple_of(frame_bytes) {
+        return Err(JuError::ValidationError(
+            "WAV data chunk is empty or misaligned".to_string(),
+        ));
+    }
+
+    let mut mono = Vec::with_capacity(data.len() / frame_bytes);
+    let inv_channels = 1.0_f32 / f32::from(channels);
+    for frame in data.chunks_exact(frame_bytes) {
+        let mut sum = 0.0_f32;
+        let (chunks, _) = frame.as_chunks::<2>();
+        for &[b0, b1] in chunks {
+            let s = i16::from_le_bytes([b0, b1]);
+            sum += f32::from(s) / PCM16_SCALE;
+        }
+        mono.push(sum * inv_channels);
+    }
+
+    Ok((mono, sample_rate))
 }
 
 /// Drops entries older than [`LOG_RETENTION_MS`] and returns their ids; future entries stay.
@@ -548,6 +641,44 @@ mod tests {
         assert_eq!(u32_at(40) as usize, samples.len() * 2);
         assert_eq!(i16::from_le_bytes([wav[44 + 6], wav[44 + 7]]), i16::MAX);
         assert_eq!(i16::from_le_bytes([wav[44 + 8], wav[44 + 9]]), i16::MIN);
+    }
+
+    #[test]
+    fn decode_wav_roundtrips_and_rejects_invalid_inputs() {
+        let samples = [0i16, 16_384, -16_384, i16::MAX, i16::MIN];
+        let wav = encode_wav_pcm16_mono(&samples, 16_000);
+        let (decoded, rate) = decode_wav_pcm16_mono(&wav).expect("valid wav should decode");
+        assert_eq!(rate, 16_000);
+        assert_eq!(decoded.len(), samples.len());
+        assert!((decoded[1] - 0.5).abs() < 1e-4);
+        assert!((decoded[2] + 0.5).abs() < 1e-4);
+
+        // Invalid header
+        assert!(matches!(
+            decode_wav_pcm16_mono(b"NOT_A_WAV_FILE"),
+            Err(JuError::ValidationError(_))
+        ));
+
+        // Non-PCM16 format (audio_format = 3 IEEE float)
+        let mut non_pcm = wav.clone();
+        non_pcm[20..22].copy_from_slice(&3u16.to_le_bytes());
+        assert!(matches!(
+            decode_wav_pcm16_mono(&non_pcm),
+            Err(JuError::ValidationError(_))
+        ));
+
+        // Missing data chunk
+        assert!(matches!(
+            decode_wav_pcm16_mono(&wav[..36]),
+            Err(JuError::ValidationError(_))
+        ));
+
+        // Empty data chunk
+        let empty_wav = encode_wav_pcm16_mono(&[], 16_000);
+        assert!(matches!(
+            decode_wav_pcm16_mono(&empty_wav),
+            Err(JuError::ValidationError(_))
+        ));
     }
 
     // --- T4 ---

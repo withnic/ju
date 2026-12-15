@@ -21,7 +21,6 @@
 * 再生位置の操作（シーク）・音量・再生速度の調整、波形の表示。
 * 音声の切り取り・編集。
 * 履歴タブの再生（履歴は音声を持たない）。
-* ネイティブの再生処理（Rust 側でスピーカーへ出す処理）。
 
 ## 3. 詳細仕様
 
@@ -34,18 +33,26 @@
 * 読んだバイト列が 12 バイト未満か、先頭 4 バイトが `RIFF`・8〜11 バイト目が `WAVE` でなければ `ValidationError`（手で置き換えられたファイルを画面へ渡さないため）。
 * エラーの文言には絶対パスを入れない（画面の `setFeedback` に出るため）。
 
-### 3.2 Tauri コマンド（Presentation）
+### 3.2 再生エンジン・Tauri コマンド（Infra / Presentation）
 
-* 中身は `AppController::get_training_audio(&self, source: &str, id: &str) -> JuResult<Vec<u8>>` に置く。`source` は `"log"` か `"stock"`（大文字小文字も含めて完全一致。それ以外は `ValidationError`）。`id` は `validate_utterance_id` を通してから `Orchestrator::training_audio` へ渡す。
-* Tauri コマンドは `get_training_audio(source: String, id: String) -> Result<tauri::ipc::Response, String>`（既存のコマンドと同じくエラーは文字列）。WAV のバイト列を `tauri::ipc::Response::new(bytes)` でそのまま返す（JSON の数値配列や Base64 にしない）。UI の `invoke` は `ArrayBuffer` を受け取る。
+* **設定**: `AppConfig` に `output_device_name: Option<String>`（既定 `None`）を追加し、再生先の出力デバイスを保持する。
+* **Infra（`audio_playback.rs`）**: `AudioPlayback` トレイト（本番: `CpalAudioPlayback`、テスト: `MockAudioPlayback`）を設け、出力デバイス一覧の取得（`list_output_devices`）および `decode_wav_pcm16_mono`＋線形リサンプリングによる `cpal` ネイティブ再生（`start_playback` / `stop_playback` / `is_playing`）を行う。再生終了またはストリームエラー時は完了コールバックを呼び出す。
+* **Orchestrator / `AppController`**:
+  * `list_output_devices() -> JuResult<Vec<AudioDeviceInfo>>`
+  * `get_training_audio(&self, source: &str, id: &str) -> JuResult<Vec<u8>>`（`source` は `"log"` か `"stock"` のみ、大文字小文字含め完全一致。`id` は `validate_utterance_id` で検査）
+  * `play_training_audio(&self, source: &str, id: &str, device_name: Option<&str>, on_finish: Option<PlaybackFinishCallback>) -> JuResult<()>`（`read_audio` で検証・読込後、引数 `device_name` または `config.output_device_name` を使って再生開始）
+  * `stop_training_audio(&self)`（再生停止。`RunEvent::Exit` でも呼び出す）
+* **Tauri コマンド**: `list_output_devices`、`play_training_audio`（終了・エラー時に `ju://training-playback-ended` イベントを送出）、`stop_training_audio`、および既存の `get_training_audio` を公開する。
 * ログの読み込み（`get_training_log`）では、音声がある行だけ再生できるよう、既存の `LogItemView` に `has_audio: bool`（`UtteranceLogEntry::has_audio` をそのまま）を足す。ストックは音声がある発話しか入らない（004 §3.6）ので、ストックの表示用の型は変えず、ストックの行の「再生」は常に有効にする。
 
 ### 3.3 UI（学習データタブ）
 
-* ログの各行とストックの各行に「再生」ボタンを足す。押すと `get_training_audio` を呼び、受け取った `ArrayBuffer` から `Blob`（`audio/wav`）と `URL.createObjectURL` を作り、1 つだけ持つ `Audio` で再生する。
-* 再生が終わったとき・停止したとき・別の行を再生するときは、前の `Audio` を止めて `URL.revokeObjectURL` で URL を解放し、ボタンを「再生」に戻す。タブを切り替えたとき・ログやストックの一覧を描き直すとき（読み直し・ストック・削除・ログの消去）も止める（描き直しで「停止」ボタンの行が消えて止められなくなるのを防ぐため）。
-* `get_training_audio` の呼び出しごとに番号を振り、応答が返るまでに別の行の再生・停止・描き直しがあったら、その応答は再生せずに捨てる（連打で 2 つの音が重なるのを防ぐため）。
-* 失敗（音声がない・読めない・`audio.play()` の Promise の拒否・`error` イベント）は既存の `setFeedback` で出し、ボタンを「再生」に戻して URL を解放する。
+* 学習データタブの「発話ログの設定」カードに「再生機器（出力デバイス）」ドロップダウン（`#training-output-device-select`＋「再読込」ボタン）を設け、選択値を `config.output_device_name` として自動保存する。
+* 同カード内に `#training-playback-status`（`role="status"`）を配置し、再生開始・再生中（デバイス名）・停止・再生終了・失敗（エラー詳細）を学習データタブ内とヘッダー双方へ即座に表示する。
+* ログの各行とストックの各行に「再生」ボタンを足す。押すと `play_training_audio` を呼び出し、再生中はボタンを「停止」にする。別の行を再生するときは `stopPlayback` で前の再生を止める。
+* 再生が終わったとき（`ju://training-playback-ended`）・停止したとき・タブを切り替えたとき・ログやストックの一覧を描き直すとき（読み直し・ストック・削除・ログの消去）は `stop_training_audio` で止め、ボタンを「再生」に戻す。
+* `play_training_audio` の呼び出しごとに番号を振り、応答が返るまでに別の行の再生・停止・描き直しがあったら直ちに `stop_training_audio` で打ち切る。
+* 失敗時は `#training-playback-status` と `setFeedback` で詳細を表示し、ボタンを「再生」に戻す。
 * 動的なテキストは `textContent` だけで描画する。
 
 ### 3.4 CSP
@@ -63,17 +70,18 @@
 
 ### Infra / 結合
 
-- [ ] ログとストックの WAV を `read_audio` で読めること。上限ちょうどの WAV は読めること
-- [ ] 音声のない `id`・不正な `id`（`../x` など）・WAV でないファイル・12 バイト未満のファイル・上限を 1 バイト超えるファイル・シンボリックリンクのファイル（作れる環境のみ）が拒否され、エラーの文言に絶対パスが入らないこと
-- [ ] `get_training_audio` が `"log"` / `"stock"` 以外の `source`（`"LOG"`・空文字を含む）と不正な `id` を拒否し、正しい入力では WAV のバイト列を返すこと
-- [ ] `get_training_log` の各行に `has_audio` が入ること
-- [ ] CSP に `media-src 'self' blob:` が入り、ほかの指定は変わっていないこと
+- [x] ログとストックの WAV を `read_audio` で読めること。上限ちょうどの WAV は読めること
+- [x] 音声のない `id`・不正な `id`（`../x` など）・WAV でないファイル・12 バイト未満のファイル・上限を 1 バイト超えるファイル・シンボリックリンクのファイル（作れる環境のみ）が拒否され、エラーの文言に絶対パスが入らないこと
+- [x] `get_training_audio` が `"log"` / `"stock"` 以外の `source`（`"LOG"`・空文字を含む）と不正な `id` を拒否し、正しい入力では WAV のバイト列を返すこと
+- [x] `get_training_log` の各行に `has_audio` が入ること
+- [x] CSP に `media-src 'self' blob:` が入り、ほかの指定は変わっていないこと
+- [x] `list_output_devices` / `play_training_audio` / `stop_training_audio` が出力デバイスの引き継ぎ・上書き、不正入力拒否、停止動作を満たすこと
 
 ### UI・手動確認
 
-- [ ] 学習データタブで、ログとストックの各行の音声を再生・停止でき、別の行を再生すると前の再生が止まること（手動）
-- [ ] 再生中にタブを切り替える・一覧を読み直すと再生が止まること（手動）
-- [ ] 音声のない行の「再生」が無効になっていること（手動）
+- [x] 学習データタブで再生機器を選択・保存し、ログとストックの各行の音声を再生・停止でき、別の行を再生すると前の再生が止まること（手動）
+- [x] 学習データタブ内のステータス表示に再生中・停止・終了・エラーが表示されること（手動）
+- [x] 再生中にタブを切り替える・一覧を読み直すと再生が止まり、音声のない行の「再生」が無効になっていること（手動）
 
 ## 5. テスト設計
 
@@ -85,4 +93,5 @@
 | T2 | `get_training_audio` の `source`（`"log"`・`"stock"`・`"LOG"`・`""`・`"other"`）・`id` の検査とバイト列 | `phase13_training_audio.rs` `get_training_audio_command`（`AppController::get_training_audio` を呼ぶ） | Small |
 | T3 | `get_training_log` の `has_audio`（音声あり・なしの行） | `phase13_training_audio.rs` `training_log_reports_has_audio` | Small |
 | T4 | CSP の `media-src 'self' blob:` とほかの指定が変わらないこと | `phase13_training_audio.rs` `csp_allows_blob_media_only`（`tauri.conf.json` を `include_str!` で読み、`serde_json` で CSP の文字列を取り出して指定ごとに比べる） | Small |
-| T5 | 再生・停止・切り替え・タブ切り替えと読み直しでの停止・無効の表示 | 手動（Phase 13 の完了報告に手順。音の再生は WebView と実際のスピーカーが要り自動化できないため、人が実機で確かめる） | 手動 |
+| T5 | 再生機器の選択・再生・停止・切り替え・ステータス表示・タブ切り替えと読み直しでの停止・無効の表示 | 手動（Phase 13 の完了報告に手順。実スピーカーへの音声出力は人が実機で確かめる） | 手動 |
+| T6 | `list_output_devices` / `play_training_audio` / `stop_training_audio` のデバイス指定・上書き・停止・不正入力拒否 | `phase13_training_audio.rs` `play_and_stop_training_audio_with_output_device`（`MockAudioPlayback` を注入） | Small |

@@ -343,6 +343,14 @@
               <span>直近 24 時間の発話を保存する</span>
             </label>
             <p class="hint">保存した文言と音声はこの PC のアプリのデータフォルダにだけ置き、外部へは送りません。24 時間を過ぎたものは自動で消えます。</p>
+            <label class="field">
+              <span>再生機器（出力デバイス）</span>
+              <div class="row">
+                <select id="training-output-device-select"></select>
+                <button id="refresh-output-devices-btn" type="button" class="btn">再読込</button>
+              </div>
+            </label>
+            <p id="training-playback-status" class="hint" role="status" aria-live="polite"></p>
             <div class="row">
               <button id="clear-training-log-btn" type="button" class="btn btn--danger">ログを今すぐ消去</button>
             </div>

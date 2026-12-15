@@ -130,6 +130,7 @@
   const state = {
     config: null,
     devices: [],
+    outputDevices: [],
     translationModelLoaded: false,
     isRecordingHotkey: false,
     hotkeyBeforeRecord: DEFAULT_HOTKEY,
@@ -140,6 +141,7 @@
     initialized: false,
     trainingLoadSeq: 0,
     trainingDrafts: { log: {}, stock: {} },
+    playback: { button: null, seq: 0 },
     glossaryTerms: [],
     glossaryModes: [],
     glossaryCheckTimer: null,
@@ -182,8 +184,18 @@
       });
   }
 
+  function setPlaybackStatus(text, isError) {
+    const el = document.getElementById("training-playback-status");
+    if (el) {
+      el.textContent = text;
+      el.classList.toggle("feedback--error", Boolean(isError));
+    }
+    setFeedback(text, isError);
+  }
+
   function switchTab(tabName) {
     if (TAB_NAMES.indexOf(tabName) < 0) return;
+    stopPlayback(true);
     document.querySelectorAll(".tab").forEach(function (btn) {
       btn.classList.toggle("is-active", btn.dataset.tab === tabName);
     });
@@ -271,14 +283,14 @@
     }
   }
 
-  function renderDevices(devices, selectedName) {
-    const select = document.getElementById("input-device-select");
+  function renderDeviceSelect(selectId, defaultLabel, devices, selectedName) {
+    const select = document.getElementById(selectId);
     if (!select) return;
     clearChildren(select);
 
     const defaultOpt = document.createElement("option");
     defaultOpt.value = "";
-    defaultOpt.textContent = "システムの既定マイク";
+    defaultOpt.textContent = defaultLabel;
     select.appendChild(defaultOpt);
 
     (devices || []).forEach(function (dev) {
@@ -297,6 +309,19 @@
     }
 
     select.value = selectedName || "";
+  }
+
+  function renderDevices(devices, selectedName) {
+    renderDeviceSelect("input-device-select", "システムの既定マイク", devices, selectedName);
+  }
+
+  function renderOutputDevices(devices, selectedName) {
+    renderDeviceSelect(
+      "training-output-device-select",
+      "システムの既定出力",
+      devices,
+      selectedName
+    );
   }
 
   function renderGlossarySummary(summary) {
@@ -546,6 +571,7 @@
   function applyConfigToForm(cfg) {
     state.config = JSON.parse(JSON.stringify(cfg));
     renderDevices(state.devices, cfg.input_device_name || "");
+    renderOutputDevices(state.outputDevices, cfg.output_device_name || "");
 
     document.getElementById("startup-enabled").checked = Boolean(cfg.startup_enabled);
     renderBadgePositionSelect(cfg);
@@ -590,6 +616,8 @@
     const shouldNormalize = normalizeFields !== false;
     const base = state.config ? JSON.parse(JSON.stringify(state.config)) : {};
     const selectedDevice = document.getElementById("input-device-select").value;
+    const outputSelect = document.getElementById("training-output-device-select");
+    const selectedOutputDevice = outputSelect ? outputSelect.value : "";
     const defaultEndpoint = document.getElementById("default-endpoint-url").value.trim();
 
     const hotkeyEl = document.getElementById("hotkey-input");
@@ -613,6 +641,7 @@
     }
 
     base.input_device_name = selectedDevice ? selectedDevice : null;
+    base.output_device_name = selectedOutputDevice ? selectedOutputDevice : null;
     base.startup_enabled = document.getElementById("startup-enabled").checked;
     const badgePositionValue = document.getElementById("badge-position-select").value;
     if (badgePositionValue === DRAGGED_BADGE_POSITION) {
@@ -674,6 +703,19 @@
       renderDevices(state.devices, state.config ? state.config.input_device_name : "");
     } catch (err) {
       setFeedback("マイク一覧取得失敗: " + String(err), true);
+    }
+  }
+
+  async function refreshOutputDevices() {
+    try {
+      const devices = await invoke("list_output_devices");
+      state.outputDevices = devices || [];
+      renderOutputDevices(
+        state.outputDevices,
+        state.config ? state.config.output_device_name : ""
+      );
+    } catch (err) {
+      setPlaybackStatus("再生機器一覧取得失敗: " + String(err), true);
     }
   }
 
@@ -1242,6 +1284,65 @@
       " 件";
   }
 
+  // Stops the current playback and makes any in-flight start request stale.
+  function stopPlayback(silent) {
+    const pb = state.playback;
+    const wasActive = Boolean(pb.button);
+    pb.seq += 1;
+    if (pb.button) pb.button.textContent = "再生";
+    pb.button = null;
+    if (wasActive) {
+      invoke("stop_training_audio").catch(function () {});
+      if (!silent) {
+        setPlaybackStatus("再生を停止しました", false);
+      }
+    }
+  }
+
+  async function startPlayback(btn, source, id) {
+    stopPlayback(true);
+    const pb = state.playback;
+    const seq = pb.seq;
+    pb.button = btn;
+    btn.textContent = "停止";
+    const outputSelect = document.getElementById("training-output-device-select");
+    const selectedDevice = outputSelect ? outputSelect.value : "";
+    const deviceLabel = selectedDevice || "システムの既定出力";
+    setPlaybackStatus("再生を開始しています…", false);
+    try {
+      await invoke("play_training_audio", {
+        source: source,
+        id: id,
+        deviceName: selectedDevice ? selectedDevice : null,
+      });
+      if (seq !== pb.seq) {
+        invoke("stop_training_audio").catch(function () {});
+        return;
+      }
+      setPlaybackStatus("再生中…（" + deviceLabel + "）", false);
+    } catch (err) {
+      if (seq !== pb.seq) return;
+      pb.seq += 1;
+      if (pb.button === btn) {
+        btn.textContent = "再生";
+        pb.button = null;
+      }
+      setPlaybackStatus("再生失敗: " + String(err), true);
+    }
+  }
+
+  function createPlayButton(source, id, enabled) {
+    const btn = createButton("再生", "btn", function () {
+      if (state.playback.button === btn) {
+        stopPlayback(false);
+      } else {
+        void startPlayback(btn, source, id);
+      }
+    });
+    btn.disabled = !enabled;
+    return btn;
+  }
+
   function renderTrainingLog(items) {
     const listEl = document.getElementById("training-log-list");
     if (!listEl) return;
@@ -1284,6 +1385,7 @@
       // The input reverts to source_text on reload, so re-stocking here would overwrite the corrected text.
       stockBtn.disabled = !item.stockable || item.stocked;
       input.readOnly = item.stocked;
+      actions.appendChild(createPlayButton("log", item.id, item.has_audio === true));
       actions.appendChild(stockBtn);
       header.appendChild(actions);
       card.appendChild(header);
@@ -1357,6 +1459,7 @@
           "削除失敗"
         );
       });
+      actions.appendChild(createPlayButton("stock", item.id, true));
       actions.appendChild(saveBtn);
       actions.appendChild(deleteBtn);
       header.appendChild(actions);
@@ -1380,6 +1483,8 @@
     ]);
     // A newer reload started while this one was waiting; let it render instead.
     if (seq !== state.trainingLoadSeq) return;
+    // Re-rendering removes the row whose "停止" button would stop the current playback.
+    stopPlayback(true);
 
     const errors = [];
     const summaryEl = document.getElementById("training-summary");
@@ -1949,8 +2054,12 @@
     document.getElementById("refresh-devices-btn").addEventListener("click", function () {
       void loadDevices();
     });
+    document.getElementById("refresh-output-devices-btn").addEventListener("click", function () {
+      void refreshOutputDevices();
+    });
     [
       "input-device-select",
+      "training-output-device-select",
       "badge-position-select",
       "startup-enabled",
       "trigger-mode-select",
@@ -2129,8 +2238,9 @@
         invokeWithStartupRetry("get_config"),
         invokeWithStartupRetry("get_status"),
       ]);
-      // After get_config so backend state is managed; not awaited (the mic list can be slow).
+      // After get_config so backend state is managed; not awaited (the mic/output list can be slow).
       const devicesPromise = loadDevices();
+      const outputDevicesPromise = refreshOutputDevices();
       if (cfgRes.status === "fulfilled" && cfgRes.value) {
         applyConfigToForm(cfgRes.value);
       }
@@ -2145,6 +2255,7 @@
         await showMainWindow();
       }
       await devicesPromise;
+      await outputDevicesPromise;
       await loadGlossarySummary();
       await loadDiagnostics();
     } catch (err) {
@@ -2163,6 +2274,17 @@
     await tauri.event.listen("ju:open-tab", function (event) {
       if (typeof event.payload === "string") {
         switchTab(event.payload);
+      }
+    });
+    await tauri.event.listen("ju://training-playback-ended", function (event) {
+      const pb = state.playback;
+      if (pb.button) pb.button.textContent = "再生";
+      pb.button = null;
+      const payload = event && event.payload;
+      if (payload && payload.error) {
+        setPlaybackStatus("再生失敗: " + String(payload.error), true);
+      } else {
+        setPlaybackStatus("再生を終了しました", false);
       }
     });
   }

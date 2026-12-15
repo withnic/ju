@@ -17,8 +17,10 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, State, WebviewWindow};
 
 use crate::infra::audio_capture::AudioDeviceInfo;
+use crate::infra::audio_playback::PlaybackFinishCallback;
 use crate::infra::orchestrator::{AppCandidates, AppState, Orchestrator};
 use crate::infra::os_adapter::parse_hotkey_binding;
+use crate::infra::training_store::AudioSource;
 use crate::infra::whisper_engine::ComputeBackend;
 use crate::presentation::badge::{
     badge_view_model_from_state, position_badge_window, BadgeViewModel, BADGE_STATE_EVENT,
@@ -26,6 +28,15 @@ use crate::presentation::badge::{
 };
 use crate::presentation::mask_sensitive_text;
 use crate::presentation::tray::sync_language_output_checks;
+
+/// Tauri event emitted when training audio playback finishes or fails.
+pub const TRAINING_PLAYBACK_ENDED_EVENT: &str = "ju://training-playback-ended";
+
+/// Payload emitted with [`TRAINING_PLAYBACK_ENDED_EVENT`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TrainingPlaybackEndedPayload {
+    pub error: Option<String>,
+}
 
 /// Hook for re-registering global hotkeys when `AppConfig.hotkey` changes.
 pub trait HotkeyReloader: Send + Sync {
@@ -92,6 +103,7 @@ pub struct LogItemView {
     pub stockable: bool,
     pub reason: Option<String>,
     pub stocked: bool,
+    pub has_audio: bool,
 }
 
 /// Counts shown at the top of the training stock list.
@@ -181,6 +193,16 @@ fn validate_parent_dir(parent_dir: &str) -> JuResult<()> {
         ));
     }
     validate_path_lexical(parent_dir, "parent_dir")
+}
+
+fn parse_audio_source(source: &str) -> JuResult<AudioSource> {
+    match source {
+        "log" => Ok(AudioSource::Log),
+        "stock" => Ok(AudioSource::Stock),
+        _ => Err(JuError::ValidationError(
+            "audio source must be \"log\" or \"stock\"".to_string(),
+        )),
+    }
 }
 
 /// Thin Presentation-layer controller delegating validation to `ju-core` and actions to [`Orchestrator`].
@@ -476,6 +498,11 @@ impl AppController {
         self.orchestrator.list_input_devices()
     }
 
+    /// Lists available audio output devices.
+    pub fn list_output_devices(&self) -> JuResult<Vec<AudioDeviceInfo>> {
+        self.orchestrator.list_output_devices()
+    }
+
     /// Returns a summary of the active Toranomaki glossary and resolved mode list.
     pub fn get_glossary_summary(&self) -> GlossarySummary {
         let config = self.orchestrator.config();
@@ -513,6 +540,7 @@ impl AppController {
                     stockable: reason.is_none(),
                     reason,
                     stocked,
+                    has_audio: entry.has_audio,
                     id: entry.id,
                     recorded_at: entry.recorded_at,
                     duration_ms: entry.duration_ms,
@@ -536,6 +564,32 @@ impl AppController {
     /// Returns the training stock (newest first).
     pub fn list_training_stock(&self) -> JuResult<Vec<StockedUtterance>> {
         self.orchestrator.training_stock()
+    }
+
+    /// Returns the WAV bytes of a logged (`"log"`) or stocked (`"stock"`) utterance.
+    pub fn get_training_audio(&self, source: &str, id: &str) -> JuResult<Vec<u8>> {
+        let source = parse_audio_source(source)?;
+        validate_utterance_id(id)?;
+        self.orchestrator.training_audio(source, id)
+    }
+
+    /// Plays a logged (`"log"`) or stocked (`"stock"`) utterance on `device_name`.
+    pub fn play_training_audio(
+        &self,
+        source: &str,
+        id: &str,
+        device_name: Option<&str>,
+        on_finish: Option<PlaybackFinishCallback>,
+    ) -> JuResult<()> {
+        let source = parse_audio_source(source)?;
+        validate_utterance_id(id)?;
+        self.orchestrator
+            .play_training_audio(source, id, device_name, on_finish)
+    }
+
+    /// Stops any active training audio playback.
+    pub fn stop_training_audio(&self) {
+        self.orchestrator.stop_training_audio();
     }
 
     /// Updates the text of a stocked utterance.
@@ -986,6 +1040,15 @@ pub fn list_input_devices(
 }
 
 #[tauri::command]
+pub fn list_output_devices(
+    controller: State<'_, Arc<AppController>>,
+) -> Result<Vec<AudioDeviceInfo>, String> {
+    controller
+        .list_output_devices()
+        .map_err(|err| map_cmd_err(err, controller.home_dirs()))
+}
+
+#[tauri::command]
 pub fn get_glossary_summary(controller: State<'_, Arc<AppController>>) -> GlossarySummary {
     controller.get_glossary_summary()
 }
@@ -1145,6 +1208,45 @@ pub fn list_training_stock(
     controller
         .list_training_stock()
         .map_err(|err| map_cmd_err(err, controller.home_dirs()))
+}
+
+#[tauri::command]
+pub fn get_training_audio(
+    controller: State<'_, Arc<AppController>>,
+    source: String,
+    id: String,
+) -> Result<tauri::ipc::Response, String> {
+    controller
+        .get_training_audio(&source, &id)
+        .map(tauri::ipc::Response::new)
+        .map_err(|err| map_cmd_err(err, controller.home_dirs()))
+}
+
+#[tauri::command]
+pub fn play_training_audio(
+    app: AppHandle,
+    controller: State<'_, Arc<AppController>>,
+    source: String,
+    id: String,
+    device_name: Option<String>,
+) -> Result<(), String> {
+    let home_dirs = controller.home_dirs().to_vec();
+    let app_handle = app.clone();
+    let on_finish: PlaybackFinishCallback = Arc::new(move |err_opt| {
+        let payload = TrainingPlaybackEndedPayload {
+            error: err_opt.map(|msg| mask_sensitive_text(&msg, &home_dirs)),
+        };
+        let _ = app_handle.emit(TRAINING_PLAYBACK_ENDED_EVENT, payload);
+    });
+    controller
+        .play_training_audio(&source, &id, device_name.as_deref(), Some(on_finish))
+        .map_err(|err| map_cmd_err(err, controller.home_dirs()))
+}
+
+#[tauri::command]
+pub fn stop_training_audio(controller: State<'_, Arc<AppController>>) -> Result<(), String> {
+    controller.stop_training_audio();
+    Ok(())
 }
 
 #[tauri::command]

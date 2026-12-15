@@ -302,6 +302,7 @@ mod tests {
         let legacy_json = r#"{ "model_path": "models/custom.gguf", "hotkey": "Alt+Space" }"#;
         let parsed = parse_config_json(legacy_json).expect("legacy JSON should deserialize");
         assert_eq!(parsed.badge_position, BadgePosition::BottomRight);
+        assert_eq!(parsed.output_device_name, None);
         assert_eq!(
             AppConfig::default().badge_position,
             BadgePosition::BottomRight

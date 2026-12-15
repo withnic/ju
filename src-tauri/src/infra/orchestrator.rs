@@ -29,6 +29,7 @@ use serde::{Deserialize, Serialize};
 use tokio::task::JoinHandle;
 
 use crate::infra::audio_capture::{AudioCapture, AudioDeviceInfo};
+use crate::infra::audio_playback::{AudioPlayback, CpalAudioPlayback, PlaybackFinishCallback};
 use crate::infra::glossary_editor::{GlossaryEditor, GLOSSARY_BACKUP_DIR_NAME};
 use crate::infra::http_client::EndpointClient;
 use crate::infra::os_adapter::{
@@ -36,7 +37,7 @@ use crate::infra::os_adapter::{
     HotkeyTriggerAdapter, OsAdapter,
 };
 use crate::infra::storage::AppStorage;
-use crate::infra::training_store::{ExportResult, TrainingStore};
+use crate::infra::training_store::{AudioSource, ExportResult, TrainingStore};
 use crate::infra::translation_engine::TranslationEngine;
 use crate::infra::whisper_engine::{ComputeBackend, WhisperEngine};
 
@@ -112,6 +113,7 @@ fn set_last_error(slot: &Arc<Mutex<Option<String>>>, message: String) {
 pub struct Orchestrator {
     storage: AppStorage,
     audio_capture: Arc<Mutex<dyn AudioCapture>>,
+    audio_playback: Arc<Mutex<dyn AudioPlayback>>,
     whisper_engine: Arc<Mutex<dyn WhisperEngine>>,
     translation_engine: Arc<Mutex<dyn TranslationEngine>>,
     os_adapter: Arc<dyn OsAdapter>,
@@ -159,6 +161,7 @@ impl Orchestrator {
         Ok(Self {
             storage,
             audio_capture,
+            audio_playback: Arc::new(Mutex::new(CpalAudioPlayback::new())),
             whisper_engine,
             translation_engine,
             os_adapter,
@@ -181,6 +184,12 @@ impl Orchestrator {
             last_glossary_error: Mutex::new(None),
             recent_apps: Mutex::new(Vec::new()),
         })
+    }
+
+    /// Replaces the audio playback adapter (intended for tests).
+    pub fn with_audio_playback(mut self, playback: Arc<Mutex<dyn AudioPlayback>>) -> Self {
+        self.audio_playback = playback;
+        self
     }
 
     fn notify_state_listeners(&self, state: AppState) {
@@ -451,6 +460,15 @@ impl Orchestrator {
             .lock()
             .map_err(|_| JuError::AudioError("audio capture lock poisoned".to_string()))?;
         capture.list_input_devices()
+    }
+
+    /// Lists available audio output devices via the configured [`AudioPlayback`].
+    pub fn list_output_devices(&self) -> JuResult<Vec<AudioDeviceInfo>> {
+        let playback = self
+            .audio_playback
+            .lock()
+            .map_err(|_| JuError::AudioError("audio playback lock poisoned".to_string()))?;
+        playback.list_output_devices()
     }
 
     /// Reads persisted transcription history (newest-first, up to 20 items).
@@ -913,6 +931,49 @@ impl Orchestrator {
     /// Returns the training stock (newest first).
     pub fn training_stock(&self) -> JuResult<Vec<StockedUtterance>> {
         self.training.load_stock()
+    }
+
+    /// Returns the WAV bytes of a logged or stocked utterance for playback.
+    pub fn training_audio(&self, source: AudioSource, id: &str) -> JuResult<Vec<u8>> {
+        self.training.read_audio(source, id)
+    }
+
+    /// Plays a logged or stocked utterance via the configured [`AudioPlayback`].
+    pub fn play_training_audio(
+        &self,
+        source: AudioSource,
+        id: &str,
+        device_name: Option<&str>,
+        on_finish: Option<PlaybackFinishCallback>,
+    ) -> JuResult<()> {
+        let wav_bytes = self.training.read_audio(source, id)?;
+        let configured_device = self.config().output_device_name;
+        let target_device = device_name
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_string)
+            .or(configured_device);
+        let mut playback = self
+            .audio_playback
+            .lock()
+            .map_err(|_| JuError::AudioError("audio playback lock poisoned".to_string()))?;
+        playback.start_playback(&wav_bytes, target_device.as_deref(), on_finish)
+    }
+
+    /// Stops any active training audio playback.
+    pub fn stop_training_audio(&self) {
+        match self.audio_playback.lock() {
+            Ok(mut playback) => playback.stop_playback(),
+            Err(poisoned) => poisoned.into_inner().stop_playback(),
+        }
+    }
+
+    /// Returns `true` when training audio playback is active.
+    pub fn is_training_audio_playing(&self) -> bool {
+        match self.audio_playback.lock() {
+            Ok(playback) => playback.is_playing(),
+            Err(poisoned) => poisoned.into_inner().is_playing(),
+        }
     }
 
     /// Updates the text of a stocked utterance.
