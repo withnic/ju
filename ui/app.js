@@ -139,6 +139,7 @@
     autoSavePending: false,
     initialized: false,
     trainingLoadSeq: 0,
+    trainingDrafts: { log: {}, stock: {} },
   };
 
   function getTauri() {
@@ -842,6 +843,23 @@
     return input;
   }
 
+  // Keeps unsaved edits of other rows across the reload that follows each training action.
+  function createDraftInput(drafts, id, value) {
+    const hasDraft = Object.prototype.hasOwnProperty.call(drafts, id);
+    const input = createTextInput(hasDraft ? drafts[id] : value);
+    input.addEventListener("input", function () {
+      drafts[id] = input.value;
+    });
+    return input;
+  }
+
+  function pruneDrafts(drafts, items) {
+    const live = new Set((items || []).map(function (item) { return item.id; }));
+    Object.keys(drafts).forEach(function (id) {
+      if (!live.has(id)) delete drafts[id];
+    });
+  }
+
   function appendHint(listEl, text) {
     const p = document.createElement("p");
     p.className = "hint";
@@ -902,20 +920,24 @@
       meta.textContent = formatLocalTime(item.recorded_at) + " | " + formatDurationMs(item.duration_ms);
       header.appendChild(meta);
 
-      const input = createTextInput(item.source_text);
+      const drafts = state.trainingDrafts.log;
+      const input = item.stocked ? createTextInput(item.source_text) : createDraftInput(drafts, item.id, item.source_text);
       const actions = document.createElement("div");
       actions.className = "row";
-      const stockBtn = createButton(item.stocked ? "文言を更新" : "ストック", "btn", function () {
+      const stockBtn = createButton("ストック", "btn", function () {
         void runTrainingAction(
           stockBtn,
-          function () {
-            return invoke("stock_utterance", { id: item.id, transcription: input.value });
+          async function () {
+            await invoke("stock_utterance", { id: item.id, transcription: input.value });
+            delete drafts[item.id];
           },
           "ストックしました",
           "ストック失敗"
         );
       });
-      stockBtn.disabled = !item.stockable;
+      // The input reverts to source_text on reload, so re-stocking here would overwrite the corrected text.
+      stockBtn.disabled = !item.stockable || item.stocked;
+      input.readOnly = item.stocked;
       actions.appendChild(stockBtn);
       header.appendChild(actions);
       card.appendChild(header);
@@ -927,7 +949,7 @@
 
       const notes = [];
       if (item.reason) notes.push("ストックできません: " + item.reason);
-      if (item.stocked) notes.push("ストック済み");
+      if (item.stocked) notes.push("ストック済み（文言は下のストックの一覧で直せます）");
       if (notes.length > 0) {
         const note = document.createElement("p");
         note.className = "hint";
@@ -962,14 +984,16 @@
         (item.exported_at ? "書き出し済み (" + formatLocalTime(item.exported_at) + ")" : "未書き出し");
       header.appendChild(meta);
 
-      const input = createTextInput(item.transcription);
+      const drafts = state.trainingDrafts.stock;
+      const input = createDraftInput(drafts, item.id, item.transcription);
       const actions = document.createElement("div");
       actions.className = "row";
       const saveBtn = createButton("保存", "btn", function () {
         void runTrainingAction(
           saveBtn,
-          function () {
-            return invoke("update_training_stock", { id: item.id, transcription: input.value });
+          async function () {
+            await invoke("update_training_stock", { id: item.id, transcription: input.value });
+            delete drafts[item.id];
           },
           "ストックの文言を保存しました",
           "保存失敗"
@@ -979,8 +1003,9 @@
         if (!window.confirm("このストック（文言と音声）を削除します。よろしいですか？")) return;
         void runTrainingAction(
           deleteBtn,
-          function () {
-            return invoke("delete_training_stock", { id: item.id });
+          async function () {
+            await invoke("delete_training_stock", { id: item.id });
+            delete drafts[item.id];
           },
           "ストックを削除しました",
           "削除失敗"
@@ -1019,6 +1044,7 @@
       errors.push(String(results[0].reason));
     }
     if (results[1].status === "fulfilled") {
+      pruneDrafts(state.trainingDrafts.log, results[1].value);
       renderTrainingLog(results[1].value);
     } else {
       const logEl = document.getElementById("training-log-list");
@@ -1029,6 +1055,7 @@
       errors.push(String(results[1].reason));
     }
     if (results[2].status === "fulfilled") {
+      pruneDrafts(state.trainingDrafts.stock, results[2].value);
       renderTrainingStock(results[2].value);
     } else {
       const stockEl = document.getElementById("training-stock-list");
@@ -1067,12 +1094,15 @@
   async function handleExportTraining() {
     const btn = document.getElementById("export-training-btn");
     const resultEl = document.getElementById("training-export-result");
+    if (btn) btn.disabled = true;
     let parentDir;
     try {
       parentDir = await invoke("pick_export_dir");
     } catch (err) {
       setFeedback("フォルダ選択失敗: " + String(err), true);
       return;
+    } finally {
+      if (btn && !parentDir) btn.disabled = false;
     }
     if (!parentDir) return;
     const onlyUnexported = document.getElementById("training-only-unexported").checked;
