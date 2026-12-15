@@ -113,16 +113,25 @@
         "cargo",
         "clippy",
         "--all-targets"
-      ],
-      [
-        "cargo",
-        "test"
       ]
     ],
     "gitignore": [
       "target/",
       "*.pdb"
     ],
-    "step_timeout": "30m"
+    "gate_steps": [
+      ["cargo", "fmt", "--check"],
+      ["cargo", "clippy", "--all-targets"]
+    ],
+    "step_timeout": "30m",
+    "test_sizes": {
+      "small": [["cargo", "test", "--", "--skip", "medium_"]],
+      "medium": [["cargo", "test"]],
+      "large": [["cargo", "test", "--", "--include-ignored"]]
+    },
+    "gate_test_sizes": {
+      "small": [["cargo", "test", "--", "--skip", "medium_"]],
+      "medium": [["cargo", "test"]]
+    }
   }
 }
