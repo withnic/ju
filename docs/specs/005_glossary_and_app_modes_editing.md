@@ -27,7 +27,7 @@ ju は Toranomaki 形式の共通辞書（既定 `~/.toranomaki/voice-glossary.y
 
 ### Out-of-Scope
 
-* 別名ごとの適用先（`alias_modes`）の編集。既存の `alias_modes` はそのまま残す（新しく足した別名には `alias_modes` を書かない＝`context_only` に従う）。
+* 別名ごとの適用先（`alias_modes`）を選んで編集する UI。既存の `alias_modes` はそのまま残す。新しく足した別名には原則 `alias_modes` を書かない（＝語の `context_only` に従う）。例外は §3.1 の「既存の語に足すときの `context_only` の食い違い」だけ。
 * モード名の変更、`pin` の編集、語の表記の変更（削除して足し直す）。
 * 外部辞書の取り込み（Toranomaki の `merge`）・Hex への同期。
 * ju が辞書のファイルを新しく作ること（辞書のパスが未設定・ファイルがないときはエラーにする）。
@@ -44,13 +44,18 @@ ju は Toranomaki 形式の共通辞書（既定 `~/.toranomaki/voice-glossary.y
 * モードのキー: 文書に `hex_modes` があればそれを、`app_modes` があればそれを書き換える。両方あれば `ValidationError`（どちらを直すか決められないため）。どちらもなければ `hex_modes` を作る（Toranomaki が読むキー）。
 * `terms` の要素が文字列だけ（例: `- "Kubernetes"`）のときは、その語に別名を足すときに `{ term: ..., aliases: [...] }` のマッピングに置き換える。
 * `aliases` が文字列 1 つのときは、別名を足すときにリストに置き換える。
+* **語の特定**: 語は `term` の文字列（前後の空白を除いた完全一致、大小文字を区別）で指定する。実際の辞書には同じ `term` の要素が複数ある（例: 別名の種類ごとに分けた `bare`）。別名の追加は最初に一致した要素に足す。語の削除は一致したすべての要素を消す（UI の確認で件数を出す）。別名の削除は、その別名を持つ一致した要素すべてから消す。
+* **別名の削除**: その要素の `alias_modes` に同じ別名のキーがあれば一緒に消し、`alias_modes` が空になればキーごと消す。別名がなくなった語は残す。
+* **既存の語に足すときの `context_only` の食い違い**: 入力の「文脈でのみ読み替える」と既存の語の `context_only`（未記載は `false`）が違うとき、新しい別名にだけ `alias_modes` を書いて入力の意図を守る（文脈のみなら `[]`、自動で置き換えるなら `global`。どちらも Toranomaki の形式の値）。既存の語の `context_only` は変えない。
+* **既存の語に足すときのメモ**: 既存の語に `note` がなければ入力のメモを入れる。あれば変えず、注意（「メモは既存の語のものを残しました」）を返す。
 
 ### 3.2 検証（Core の純粋関数）
 
 * 表記・別名・メモ・モード名・アプリ名は、前後の空白を除き、改行・タブなどの制御文字を含まないこと。長さは表記・別名・モード名・アプリ名が 1〜100 文字、メモが 0〜500 文字（Unicode のスカラー値で数える）。
 * 別名は 1 個以上。表記と同じ別名、同じ入力の中の重複は `ValidationError`。
 * 別名がほかの語の別名にすでにあるときは `ValidationError`（「すでに『<その語>』の別名です」）。同じ語にすでにある別名は黙って飛ばす。
-* 部分一致の注意（§2 の 3）は、新しい別名 `a` について、ほかの語の表記・別名 `x`（`x != a`）が `a` を含むか `a` が `x` を含むものを、`(語, 該当の文字列)` の一覧で返す。
+* 部分一致の注意（§2 の 3）は、新しい別名 `a` について、ほかの語の別名 `x`（`x != a`。等しいものは上の `ValidationError`）と、ほかの語の表記 `x`（等しいものも含む）が `a` を含むか `a` が `x` を含むものを、`(語, 該当の文字列)` の一覧で返す。「ほかの語」は追加先と `term` が違う要素を指す。
+* モード名は `global`（ASCII の大小文字を区別しない）を拒否する（`alias_modes` の `global` と区別できなくなるため）。
 * モード名が既存と重なる追加、存在しないモードの削除・アプリの追加は `ValidationError`。モードの削除は、そのモード名を `alias_modes` で参照している別名があれば `ValidationError`（参照している語と別名を挙げる）。設定の `mode_behaviors` に同じ名前があれば、削除は止めずに「モード別ルールが残っています」と注意を返す。
 * 同じモードに同じアプリ（ASCII の大小文字を区別しない比較）を二重に足さない（黙って飛ばす）。別のモードにすでに登録されたアプリを足すときは注意を返す（モード解決はモード名の昇順で最初に一致したものを使うため）。
 
@@ -59,7 +64,7 @@ ju は Toranomaki 形式の共通辞書（既定 `~/.toranomaki/voice-glossary.y
 1. 辞書のパスは今の設定の `glossary_path`（空なら `ValidationError`「辞書ファイルを設定してください」）。`validate_existing_file_path` でシンボリックリンクを拒否し、通常のファイルであることを確かめる。
 2. 編集の操作ごとに、ファイルを読み（元のバイト列を持つ）→ Core で変える → 書く、を `GlossaryEditor` 内の `Mutex` の中で行う。UI は語やモードを名前で指定し、古い一覧の番号で指定しない。
 3. 書く直前にファイルを読み直し、手順 2 で読んだバイト列と違えば中止する（「辞書がほかで更新されました。読み直してから、もう一度保存してください」）。
-4. 元のバイト列を、アプリのデータフォルダの `glossary_backups/voice-glossary-<YYYYMMDD>-<HHMMSS>Z.yaml`（UTC。同じ秒に重なれば `-1`・`-2` を付ける）に書き、`voice-glossary-*.yaml` の新しい 3 個だけを残す。バックアップに失敗したら保存しない。
+4. 元のバイト列を、アプリのデータフォルダの `glossary_backups/voice-glossary-<YYYYMMDD>-<HHMMSS>Z.yaml`（UTC。同じ秒に重なれば `...Z-1.yaml`・`...Z-2.yaml` を付ける）に書き、新しい 3 個だけを残す。新しさは名前から読み取った（時刻, 番号）の順で決める（Core の純粋関数。名前の文字列順では `Z-1.yaml` が `Z.yaml` より前に並ぶため使わない）。名前の形に合わないファイル、シンボリックリンク、通常のファイルでないものは数えず、消さない。バックアップに失敗したら保存しない（古いバックアップの削除の失敗は保存を止めず、注意に含める）。
 5. 辞書のファイルは、辞書の親フォルダを境界にした `atomic_write_bytes` で置き換える。
 6. 保存できたら、書いた内容から読み直した `VoiceGlossary` を Orchestrator にすぐ反映する（ファイル監視のリロードも後から来るが、同じ内容なので問題ない）。
 
@@ -73,7 +78,7 @@ ju は Toranomaki 形式の共通辞書（既定 `~/.toranomaki/voice-glossary.y
 
 * 既存の「Toranomaki 辞書」の節の下に「語を追加」「語の一覧」「モードとアプリ」の節を足す。
 * **語を追加**: 表記、別名（1 行に 1 つ）、「文脈でのみ読み替える（自動で置き換えない）」のチェック、メモ。入力が変わったら注意を問い合わせて表示し、「辞書に追加」で保存する。同じ表記があるときは「既存の語に別名を足します」と出す。
-* **語の一覧**: 検索欄（表記・別名に含まれる文字で絞る）、各語の表記・別名・「文脈のみ」の印、語の削除と別名の削除（確認付き）。
+* **語の一覧**: 検索欄（表記・別名に含まれる文字で絞る）、各語の表記・別名・「文脈のみ」の印、語の削除と別名の削除（確認付き）。同じ `term` の要素は辞書のとおり別の行に出し、語の削除の確認では「同じ表記の N 件をすべて消します」と出す。
 * **モードとアプリ**: モードごとにアプリの一覧（`.exe` で終わらないものに印）、アプリの削除、候補から選ぶかを手入力して「追加」、モードの追加（名前）と削除（確認付き）。候補は「候補を読み込む」ボタンで取る。
 * 保存の結果（成功・注意・エラー）は既存の `setFeedback` で出す。動的なテキストは `textContent` だけで描画する。
 * 既存の「モード別ルール」タブの動きは変えない。
@@ -88,16 +93,16 @@ ju は Toranomaki 形式の共通辞書（既定 `~/.toranomaki/voice-glossary.y
 
 ### Core（`crates/ju-core`）
 
-- [ ] 語の追加（新しい語、既存の語への別名の追加、文字列だけの語・文字列の `aliases` の置き換え）で、知らないキー・既存の `alias_modes`・並びが残ること
-- [ ] 検証（空・長さ・制御文字・表記と同じ別名・入力内の重複・ほかの語の別名）と、部分一致の注意が正しいこと
-- [ ] 語・別名の削除、モードの追加・削除（`alias_modes` の参照で拒否、`mode_behaviors` で注意）、アプリの追加・削除（重複は飛ばす、ほかのモードとの重なりで注意）が正しいこと
+- [ ] 語の追加（新しい語、既存の語への別名の追加、文字列だけの語・文字列の `aliases` の置き換え、`context_only` の食い違いでの `alias_modes`、メモの扱い、同じ `term` が複数あるときは最初の要素）で、知らないキー・既存の `alias_modes`・並びが残ること
+- [ ] 検証（空・長さ・制御文字・表記と同じ別名・入力内の重複・ほかの語の別名・モード名 `global`）と、部分一致の注意（ほかの語の表記と等しい別名を含む）が正しいこと
+- [ ] 語・別名の削除（同じ `term` の要素すべて、別名の `alias_modes` も消える）、モードの追加・削除（`alias_modes` の参照で拒否、`mode_behaviors` で注意）、アプリの追加・削除（重複は飛ばす、ほかのモードとの重なりで注意）が正しいこと
 - [ ] `hex_modes` / `app_modes` / 両方 / どちらもない文書の扱いが正しいこと
 - [ ] 先頭のコメントが残り、書き出しが `parse_glossary_yaml` で読めること。`:`・`#`・`"`・`true` などを含む入力でも文書が壊れないこと
 
 ### Infra / 結合（`src-tauri`）
 
 - [ ] 語の追加・モードの編集で辞書のファイルが更新され、Orchestrator の辞書にすぐ反映されること
-- [ ] 保存の前にバックアップができ、新しい 3 個だけが残ること
+- [ ] 保存の前にバックアップができ、新しい 3 個だけが残ること（同じ秒の `-1`・`-2` を含めて新しさの順が正しく、形に合わないファイルは消さない）
 - [ ] 読んでから書くまでにファイルが変わったら保存を中止し、ファイルを変えないこと
 - [ ] 辞書のパスが未設定・存在しない・シンボリックリンク・壊れた YAML のとき、書かずにエラーになること
 - [ ] アプリの候補に、録音時の前面のアプリ（新しい順・最大 20 件）とモックの開いているウィンドウの一覧が出ること
@@ -114,16 +119,16 @@ ju は Toranomaki 形式の共通辞書（既定 `~/.toranomaki/voice-glossary.y
 
 | ID | 受け入れ基準 | 置き場所・テスト名案 | 種別 |
 | :-- | :-- | :-- | :-- |
-| T1 | 語の追加と既存の内容の保持 | `ju-core` `glossary::edit` `add_term_new` / `add_aliases_to_existing` / `add_to_string_only_term` / `preserves_unknown_keys_and_order` | Small |
-| T2 | 検証と部分一致の注意 | `glossary::edit` `validate_*` / `substring_collision_warnings` | Small |
-| T3 | 語・別名の削除、モードとアプリの編集 | `glossary::edit` `remove_*` / `mode_*` / `app_*` | Small |
+| T1 | 語の追加と既存の内容の保持（`context_only` の食い違い、メモ、同じ `term` が複数） | `ju-core` `glossary::edit` `add_term_new` / `add_aliases_to_existing` / `add_to_string_only_term` / `preserves_unknown_keys_and_order` / `add_with_context_only_mismatch` / `add_keeps_existing_note` / `add_to_first_of_duplicate_terms` | Small |
+| T2 | 検証（モード名 `global` を含む）と部分一致の注意（表記と等しい別名を含む） | `glossary::edit` `validate_*` / `substring_collision_warnings` | Small |
+| T3 | 語・別名の削除（同じ `term` の全要素、`alias_modes` の掃除）、モードとアプリの編集、バックアップ名の組み立てと新しさの順 | `glossary::edit` `remove_*` / `mode_*` / `app_*` / `backup_names_*` | Small |
 | T4 | モードのキーの選び方 | `glossary::edit` `mode_key_hex_or_app_modes` | Small |
 | T5 | 先頭のコメントの保持と読み直し、特殊文字 | `glossary::edit` `header_comments_kept` / `special_characters_roundtrip` | Small |
 | T6 | ファイルの更新と Orchestrator への反映 | `src-tauri/tests/phase11_glossary_edit.rs` `add_term_updates_file_and_glossary` / `mode_edit_updates_file` | Small |
-| T7 | バックアップと 3 個の保持 | `phase11_glossary_edit.rs` `backups_keep_latest_three` | Small |
+| T7 | バックアップと 3 個の保持（同じ秒の保存を 4 回以上、形に合わないファイルは残る） | `phase11_glossary_edit.rs` `backups_keep_latest_three` | Small |
 | T8 | 同時の書き換えの検出 | `phase11_glossary_edit.rs` `concurrent_change_aborts_save` | Small |
 | T9 | パスの検査と壊れた YAML | `phase11_glossary_edit.rs` `rejects_unset_missing_symlink_and_broken_yaml` | Small |
-| T10 | アプリの候補 | `phase11_glossary_edit.rs` `app_candidates_recent_and_windows` | Small |
+| T10 | アプリの候補 | `src-tauri/tests/phase12_glossary_ui.rs` `app_candidates_recent_and_windows` | Small |
 | T11 | Tauri コマンド経由の一通りの操作と入力の検査 | `src-tauri/tests/phase12_glossary_ui.rs` `glossary_commands_roundtrip` | Small |
 | T12 | 置き換えが効くこと・VS Code のモード・Claude Code と Toranomaki での読み込み | 手動（Phase 12 の完了報告に手順） | 手動 |
 

@@ -67,11 +67,11 @@ ju で日々音声入力した発話は、その人の声・話し方・よく�
 
 ### 3.4 ログのライフサイクル
 
-1. **追加**: `keep_log == true` のとき、出力の後（履歴の保存の成否によらず）、`UtteranceLogEntry` を作り、`has_audio` なら先に `utterance_log/audio/<id>.wav` を書いてから `log.json` の先頭に足す。無音・短すぎでスキップした発話、`disabled` のモード、後処理後の文字が空の発話はログに入れない。
+1. **追加**: `keep_log == true` のとき、出力の後、履歴の記録（`TranscriptionRecord`）の `id` を決めたら履歴の保存より前にログへ足す（今の実装は履歴の保存に失敗すると `Err` で抜けるため、その前に置いて履歴の保存の成否によらずログに残す）。手順は、`log.json` を読んで検査する（壊れていればここで止め、何も書かない）→ `has_audio` なら `utterance_log/audio/<id>.wav` を書く → `log.json` の先頭に足して保存する。無音・短すぎでスキップした発話、`disabled` のモード、後処理後の文字が空の発話はログに入れない。
 2. **失敗の扱い**: ログの保存に失敗しても、文字起こし・出力・履歴の保存は止めず、状態を `Error` にせず、状態バッジの `last_error` にも入れない。最後の失敗の要約は学習データ専用の欄に持ち、診断情報で見えるようにする。
-3. **期限切れの削除**: `now_ms - recorded_at_ms > 24 時間（LOG_RETENTION_MS = 86_400_000）` の要素を外す。外す判定は Core の純粋関数で、時刻は `Clock::now_ms()` から渡す。`recorded_at_ms > now_ms`（時計が戻った場合）の要素は残す。削除は (a) ログへの追加のたび、(b) アプリの起動時、(c) 学習データタブでログを読むたびに行う。
+3. **期限切れの削除**: `now_ms - recorded_at_ms > 24 時間（LOG_RETENTION_MS = 86_400_000）` の要素を外す。外す判定は Core の純粋関数で、時刻は `Clock::now_ms()` から渡す。`recorded_at_ms > now_ms`（時計が戻った場合）の要素は残す。削除は (a) ログへの追加のたび、(b) アプリの起動時、(c) 学習データタブでログを読むたびに行う。起動時に `keep_log == false` なら、期限切れの削除の代わりに §3.4.5 の消去を行う（`config.json` を手で書き換えた・前回の消去に失敗した場合にも、オフのときはログを残さないため。`utterance_log/` がなければ何もしない）。起動時の処理は `Orchestrator` のメソッドにまとめ、`lib.rs` のセットアップからはそれを呼ぶだけにする（結合テストで確かめるため）。
 4. **掃除**: 期限切れの削除のあと、`utterance_log/audio/` の `*.wav` のうち、`log.json` の `has_audio` な `id` にないものを削除する。シンボリックリンクや `.wav` 以外のファイルには触れない。
-5. **消去**: 「ログを今すぐ消去」と `keep_log` を `false` にする保存では、`log.json` を空の配列にしてから `utterance_log/audio/` の `*.wav` を削除する（UI は確認を出す）。ストック（`training_stock/`）は消さない。
+5. **消去**: 「ログを今すぐ消去」と `keep_log` を `false` にする保存では、`log.json` を空の配列にしてから `utterance_log/audio/` の `*.wav` を削除する（UI は確認を出す）。ストック（`training_stock/`）は消さない。`log.json` が壊れていても、消去では読まずに空の配列で置き換える（消去はユーザーが明示的に捨てる操作のため）。`keep_log` を `false` にする保存では、設定の保存を先に済ませ、消去の失敗は設定の保存を失敗にせず `last_training_error` に残す。
 6. **ストック**: ログの `id` を指定してストックすると、`utterance_log/audio/<id>.wav` を `validate_existing_file_within_base` で確かめて読み、`training_stock/audio/<id>.wav` へ `atomic_write_bytes` で書いてから `stock.json` を更新する。コピーに失敗したら `stock.json` を変えない。ストックの削除は、`stock.json` から外して保存してから WAV を削除する。
 7. **並行性**: ログへの追加（パイプラインのスレッド）と設定画面の操作（Tauri コマンドのスレッド）は同時に起こりうる。`log.json`・`stock.json` の「読む → 変える → 保存」と書き出しは、`TrainingStore` 内の 1 つの `Mutex` で直列にする。
 
@@ -84,9 +84,9 @@ ju で日々音声入力した発話は、その人の声・話し方・よく�
   * `metadata.csv` — ヘッダー `file_name,transcription,split`。`file_name` は `audio/<id>.wav`。値に `,`・`"`・CR・LF を含む場合は `"` で囲み、`"` は `""` にする（RFC 4180）。
   * `audio/<id>.wav` — ストックの WAV をそのままコピー。
   * `ju_manifest.jsonl` — 1 行 1 発話の JSON。`{"id","file_name","transcription","split","recorded_at","duration_ms","raw_text","source":"ju","ju_version"}`。seimon 側の取り込みで `id` を重複の判定に使う。
-* `split`: `id` の FNV-1a 64bit ハッシュを `[0, 1)` に写し、`EXPORT_EVAL_RATIO = 0.1` 未満なら `validation`、それ以外は `train`（Rust の `DefaultHasher` は版で変わりうるので使わない）。書き出したフォルダを seimon の `dataset/` としてそのまま使うときのための値で、seimon の取り込みは使わない。
+* `split`: `id` の UTF-8 バイト列の FNV-1a 64bit ハッシュ `h` を `(h >> 11) as f64 / 2^53` で `[0, 1)` に写し、`EXPORT_EVAL_RATIO = 0.1` 未満なら `validation`、それ以外は `train`（Rust の `DefaultHasher` は版で変わりうるので使わない）。書き出したフォルダを seimon の `dataset/` としてそのまま使うときのための値で、seimon の取り込みは使わない。
 * 書き出しが全件成功したら、対象の `exported_at` を更新して `stock.json` を保存する。途中で失敗したら、作りかけのフォルダはそのまま残してエラーを返し、`exported_at` は更新しない。
-* 戻り値: 書き出したフォルダのパス、件数、`train` / `validation` の件数、合計時間。
+* 戻り値: 書き出したフォルダのパス（Windows の `canonicalize` が付ける `\\?\` は表示用に外す）、件数、`train` / `validation` の件数、合計時間。
 
 ### 3.6 UI（学習データタブ、`training`）
 
@@ -121,10 +121,11 @@ ju で日々音声入力した発話は、その人の声・話し方・よく�
 - [ ] `keep_log == true` で処理した発話がログ（`log.json` と WAV）に入り、`false` では何も書かれないこと
 - [ ] 範囲外の長さの発話は文言だけが残り（`has_audio: false`）、WAV が書かれないこと
 - [ ] 偽の時計を 24 時間 + 1 ms 進めると、ログの要素と WAV が削除されること。ストック済みの WAV は残ること
+- [ ] 起動時の処理で、`keep_log == true` なら期限切れが削除され、`false` なら残っていたログが消去されること
 - [ ] ストック・文言の更新・削除が仕様どおりに動き、範囲外の長さ・音声のないログ・不正な `id`・空の文言が拒否されること
 - [ ] 書き出しで新しいフォルダに 3 種のファイルが仕様どおりにでき、`exported_at` が更新されること。`only_unexported` と対象 0 件の扱い、親フォルダの検査（存在しない・ファイル・シンボリックリンク・同名のフォルダあり）が正しいこと
 - [ ] 消去と `keep_log` のオフでログが空になり、ストックが残ること
-- [ ] 壊れた `log.json`・`stock.json` を上書きしないこと。ログの保存に失敗しても文字起こし・出力・履歴の保存が止まらないこと
+- [ ] 壊れた `log.json`・`stock.json` を（消去以外の操作で）上書きせず、壊れた `log.json` への追加では WAV も書かないこと。ログの保存に失敗しても文字起こし・出力・履歴の保存が止まらないこと。履歴の保存に失敗してもログには残ること
 - [ ] `get_diagnostics` に件数と合計時間が含まれ、文言とパスが含まれないこと
 
 ### UI・手動確認
@@ -146,10 +147,10 @@ ju で日々音声入力した発話は、その人の声・話し方・よく�
 | T6 | CSV のクオート・manifest の各行・フォルダ名（エポック、うるう日、ミリ秒の切り捨て） | `training::service` `metadata_csv_*` / `manifest_jsonl_*` / `export_dir_name_*` | Small |
 | T7 | ストックの upsert・文言更新と `exported_at`・削除・`mark_exported`・`select_for_export`・`log.json`/`stock.json` の不正 `id`・重複・壊れた JSON | `training::service` `stock_*` / `parse_*_json_*` | Small |
 | T8 | ログの追加（`keep_log` のオン・オフ、範囲外の長さは文言だけ） | `src-tauri/tests/phase9_training_log.rs` `log_appends_only_when_enabled` / `out_of_range_logs_text_only` | Small |
-| T9 | 24 時間後の削除と WAV の掃除、ストックの WAV は残る | `phase9_training_log.rs` `expired_entries_and_audio_are_pruned` | Small |
+| T9 | 24 時間後の削除と WAV の掃除、ストックの WAV は残る。起動時の処理（オンは期限切れの削除、オフは消去） | `phase9_training_log.rs` `expired_entries_and_audio_are_pruned` / `startup_prunes_or_clears_log` | Small |
 | T10 | ストック・更新・削除と拒否のケース（何も書かれない） | `phase9_training_log.rs` `stock_update_delete_and_rejections` | Small |
 | T11 | 書き出し（中身・`exported_at`・`only_unexported`・0 件・親フォルダの検査・同名フォルダ） | `phase9_training_log.rs` `export_*` | Small |
-| T12 | 消去と `keep_log` オフ、壊れたファイル、保存失敗でパイプラインが止まらない | `phase9_training_log.rs` `clear_log_keeps_stock` / `corrupt_files_are_not_overwritten` / `log_failure_does_not_stop_pipeline` | Small |
+| T12 | 消去と `keep_log` オフ（壊れた `log.json` も消去できる）、壊れたファイル（追加で WAV も書かれない）、ログの保存失敗でパイプラインが止まらない、履歴の保存失敗でもログに残る | `phase9_training_log.rs` `clear_log_keeps_stock` / `corrupt_files_are_not_overwritten` / `log_failure_does_not_stop_pipeline` / `history_failure_still_logs` | Small |
 | T13 | Tauri コマンド経由の一通りの操作と `id`・`parent_dir` の検査、診断情報 | `src-tauri/tests/phase10_training_ui.rs` `training_commands_roundtrip` / `diagnostics_exclude_text_and_paths` | Small |
 | T14 | 学習データタブの操作、seimon での取り込み | 手動（Phase 10 の完了報告に手順。seimon 側は `002_ju_import` の完成後に人が確かめる） | 手動 |
 
