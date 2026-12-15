@@ -688,7 +688,7 @@
   }
 
   const GLOSSARY_CHECK_DELAY_MS = 300;
-  const UNMATCHED_APP_HINT = "実行ファイル名（.exe）ではないため、Windows では一致しないかもしれません";
+  const UNMATCHED_APP_HINT = "ju では一致しない可能性があります（実行ファイル名で登録してください）";
 
   async function loadGlossaryLists() {
     try {
@@ -870,6 +870,10 @@
       );
       listEl.appendChild(row);
     });
+    const hasUnmatched = state.glossaryModes.some(function (m) {
+      return (m.apps || []).some(function (app) { return app.maybe_unmatched; });
+    });
+    if (hasUnmatched) appendHint(listEl, "※ " + UNMATCHED_APP_HINT);
   }
 
   function readNewTermInput() {
