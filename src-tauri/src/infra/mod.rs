@@ -7,6 +7,7 @@ pub mod http_client;
 pub mod orchestrator;
 pub mod os_adapter;
 pub mod storage;
+pub mod training_store;
 pub mod translation_engine;
 pub mod whisper_engine;
 

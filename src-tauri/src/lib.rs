@@ -301,6 +301,7 @@ pub fn run() -> JuResult<()> {
                 )
                 .map_err(|e| e.to_string())?,
             );
+            orchestrator.run_training_startup_maintenance();
 
             let exe_path = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("ju"));
 

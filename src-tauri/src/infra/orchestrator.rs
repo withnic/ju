@@ -16,6 +16,8 @@ use ju_core::features::pipeline::model::SkipReason;
 use ju_core::features::pipeline::service::{format_language_output, prepare_japanese_text};
 use ju_core::features::routing::model::OutputPlan;
 use ju_core::features::routing::service::build_output_plan;
+use ju_core::features::training::model::{StockSummary, StockedUtterance, UtteranceLogEntry};
+use ju_core::features::training::service::{check_trainable_duration, export_dir_name};
 use ju_core::features::translation::model::TranslationRequest;
 use ju_core::shared::clock::Clock;
 use ju_core::shared::error::{JuError, JuResult};
@@ -29,6 +31,7 @@ use crate::infra::os_adapter::{
     HotkeyTriggerAdapter, OsAdapter,
 };
 use crate::infra::storage::AppStorage;
+use crate::infra::training_store::{ExportResult, TrainingStore};
 use crate::infra::translation_engine::TranslationEngine;
 use crate::infra::whisper_engine::{ComputeBackend, WhisperEngine};
 
@@ -108,6 +111,8 @@ pub struct Orchestrator {
     last_error: Arc<Mutex<Option<String>>>,
     record_seq: AtomicU64,
     pending_http_tasks: Mutex<Vec<JoinHandle<()>>>,
+    training: TrainingStore,
+    last_training_error: Mutex<Option<String>>,
 }
 
 impl Orchestrator {
@@ -128,6 +133,7 @@ impl Orchestrator {
     ) -> JuResult<Self> {
         validate_config(&initial_config)?;
         let trigger_mode = initial_config.trigger_mode.clone();
+        let training = TrainingStore::new(storage.base_dir());
         Ok(Self {
             storage,
             audio_capture,
@@ -147,6 +153,8 @@ impl Orchestrator {
             last_error: Arc::new(Mutex::new(None)),
             record_seq: AtomicU64::new(0),
             pending_http_tasks: Mutex::new(Vec::new()),
+            training,
+            last_training_error: Mutex::new(None),
         })
     }
 
@@ -209,6 +217,7 @@ impl Orchestrator {
     pub fn update_config(&self, new_config: AppConfig) -> JuResult<()> {
         validate_config(&new_config)?;
         self.storage.save_config(&new_config)?;
+        let log_turned_off = self.config().training.keep_log && !new_config.training.keep_log;
         let trigger_mode = new_config.trigger_mode.clone();
         match self.config.write() {
             Ok(mut guard) => *guard = new_config,
@@ -219,6 +228,11 @@ impl Orchestrator {
         }
         if matches!(self.state(), AppState::Error { .. }) {
             self.set_state(AppState::Idle);
+        }
+        if log_turned_off {
+            if let Err(err) = self.training.clear_log() {
+                self.set_training_error(&err);
+            }
         }
         Ok(())
     }
@@ -731,7 +745,7 @@ impl Orchestrator {
             &behavior,
             &session.active_app,
             matched_mode.clone(),
-            source_text,
+            source_text.clone(),
             final_text.clone(),
             translated_text.clone(),
             target_lang,
@@ -779,6 +793,11 @@ impl Orchestrator {
             audio: analysis.metadata,
         };
 
+        // Logged before history so a history failure still keeps the utterance (spec 004 §3.4).
+        if config.training.keep_log {
+            self.append_training_log(&record, &source_text, &recorded.samples);
+        }
+
         if let Err(err) = self.storage.append_history(record.clone()) {
             self.fail_with_error(&err);
             return Err(err);
@@ -789,6 +808,109 @@ impl Orchestrator {
             record: Box::new(record),
             output_plan: Box::new(output_plan),
         })
+    }
+
+    fn set_training_error(&self, err: &JuError) {
+        match self.last_training_error.lock() {
+            Ok(mut guard) => *guard = Some(err.to_string()),
+            Err(poisoned) => *poisoned.into_inner() = Some(err.to_string()),
+        }
+    }
+
+    fn append_training_log(
+        &self,
+        record: &TranscriptionRecord,
+        source_text: &str,
+        samples: &[f32],
+    ) {
+        let has_audio = check_trainable_duration(record.audio.duration_ms).is_ok();
+        let entry = UtteranceLogEntry {
+            id: record.id.clone(),
+            recorded_at: self.clock.now_iso(),
+            recorded_at_ms: self.clock.now_ms(),
+            duration_ms: record.audio.duration_ms,
+            raw_text: record.raw_text.clone(),
+            source_text: source_text.to_string(),
+            has_audio,
+        };
+        let samples = has_audio.then_some(samples);
+        if let Err(err) = self
+            .training
+            .append_log(entry, samples, self.clock.now_ms())
+        {
+            self.set_training_error(&err);
+        }
+    }
+
+    /// Startup upkeep: prunes expired log entries, or clears the log when `keep_log` is off.
+    pub fn run_training_startup_maintenance(&self) {
+        let res = if self.config().training.keep_log {
+            self.training.prune_log(self.clock.now_ms())
+        } else {
+            self.training.clear_log()
+        };
+        if let Err(err) = res {
+            self.set_training_error(&err);
+        }
+    }
+
+    /// Returns the last utterance log / training data failure (kept apart from `last_error`).
+    pub fn last_training_error(&self) -> Option<String> {
+        match self.last_training_error.lock() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+
+    /// Returns the utterance log (newest first) after pruning expired entries.
+    pub fn training_log(&self) -> JuResult<Vec<UtteranceLogEntry>> {
+        self.training.load_log(self.clock.now_ms())
+    }
+
+    /// Clears the utterance log, keeping the training stock.
+    pub fn clear_training_log(&self) -> JuResult<()> {
+        self.training.clear_log()
+    }
+
+    /// Stocks a logged utterance with the corrected `transcription`.
+    pub fn stock_utterance(&self, id: &str, transcription: &str) -> JuResult<StockedUtterance> {
+        self.training
+            .stock(id, transcription, &self.clock.now_iso())
+    }
+
+    /// Returns the training stock (newest first).
+    pub fn training_stock(&self) -> JuResult<Vec<StockedUtterance>> {
+        self.training.load_stock()
+    }
+
+    /// Updates the text of a stocked utterance.
+    pub fn update_training_transcription(&self, id: &str, text: &str) -> JuResult<()> {
+        self.training.update_transcription(id, text)
+    }
+
+    /// Deletes a stocked utterance and its audio.
+    pub fn delete_training_stock(&self, id: &str) -> JuResult<()> {
+        self.training.delete(id)
+    }
+
+    /// Returns counts and total duration of the training stock.
+    pub fn training_summary(&self) -> JuResult<StockSummary> {
+        self.training.summary()
+    }
+
+    /// Exports the stock as a dataset folder inside `parent_dir`.
+    pub fn export_training_data(
+        &self,
+        parent_dir: &Path,
+        only_unexported: bool,
+    ) -> JuResult<ExportResult> {
+        self.training.export(
+            parent_dir,
+            only_unexported,
+            &export_dir_name(self.clock.now_ms()),
+            &self.clock.now_iso(),
+            env!("CARGO_PKG_VERSION"),
+        )
     }
 
     fn dispatch_http_async(
