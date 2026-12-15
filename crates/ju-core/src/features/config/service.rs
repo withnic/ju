@@ -352,6 +352,28 @@ mod tests {
     }
 
     #[test]
+    fn training_config_defaults_and_legacy_json() {
+        assert!(!AppConfig::default().training.keep_log);
+
+        let legacy = parse_config_json(r#"{"hotkey": "Alt+Space"}"#).expect("legacy JSON");
+        assert_eq!(
+            legacy.training,
+            crate::features::config::model::TrainingConfig { keep_log: false }
+        );
+
+        let empty_training =
+            parse_config_json(r#"{"training": {}}"#).expect("empty training object");
+        assert!(!empty_training.training.keep_log);
+
+        let enabled =
+            parse_config_json(r#"{"training": {"keep_log": true}}"#).expect("keep_log JSON");
+        assert!(enabled.training.keep_log);
+        let round_trip =
+            parse_config_json(&serialize_config_json(&enabled).expect("serialize")).expect("parse");
+        assert_eq!(round_trip, enabled);
+    }
+
+    #[test]
     fn deserializing_legacy_json_uses_serde_defaults() {
         let legacy_json = r#"{
             "model_path": "models/custom.gguf",

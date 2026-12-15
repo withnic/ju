@@ -133,6 +133,16 @@ pub struct AppConfig {
     pub badge_position: BadgePosition,
     /// Where the user dropped the badge by dragging; overrides `badge_position` while set.
     pub badge_drag_position: Option<ScreenPoint>,
+    /// Opt-in utterance log for picking training data (spec 004).
+    #[serde(default)]
+    pub training: TrainingConfig,
+}
+
+/// Training-data settings; the utterance log is off unless the user enables it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(default)]
+pub struct TrainingConfig {
+    pub keep_log: bool,
 }
 
 impl Default for AppConfig {
@@ -175,6 +185,7 @@ impl Default for AppConfig {
             mode_behaviors: Vec::new(),
             badge_position: BadgePosition::BottomRight,
             badge_drag_position: None,
+            training: TrainingConfig::default(),
         }
     }
 }
