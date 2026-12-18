@@ -194,7 +194,8 @@ function Save-ReadmeBanner {
     )
 
     $width = 1280
-    $height = 400
+    $height = 720
+    $centerY = $height / 2
     $bmp = New-Object System.Drawing.Bitmap($width, $height, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
     $g = [System.Drawing.Graphics]::FromImage($bmp)
     $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
@@ -226,7 +227,7 @@ function Save-ReadmeBanner {
 
     # Soft radial ambient glow on the right side behind waveform
     $glowBluePath = New-Object System.Drawing.Drawing2D.GraphicsPath
-    $glowBluePath.AddEllipse(700, -80, 660, 560)
+    $glowBluePath.AddEllipse(700, ($centerY - 280), 660, 560)
     $glowBlueBrush = New-Object System.Drawing.Drawing2D.PathGradientBrush($glowBluePath)
     $glowBlueBrush.CenterColor = [System.Drawing.Color]::FromArgb(58, 59, 130, 246)
     $glowBlueBrush.SurroundColors = @([System.Drawing.Color]::FromArgb(0, 11, 17, 32))
@@ -235,7 +236,7 @@ function Save-ReadmeBanner {
     $glowBluePath.Dispose()
 
     $glowCyanPath = New-Object System.Drawing.Drawing2D.GraphicsPath
-    $glowCyanPath.AddEllipse(830, 20, 420, 360)
+    $glowCyanPath.AddEllipse(830, ($centerY - 180), 420, 360)
     $glowCyanBrush = New-Object System.Drawing.Drawing2D.PathGradientBrush($glowCyanPath)
     $glowCyanBrush.CenterColor = [System.Drawing.Color]::FromArgb(46, 34, 211, 238)
     $glowCyanBrush.SurroundColors = @([System.Drawing.Color]::FromArgb(0, 11, 17, 32))
@@ -259,7 +260,7 @@ function Save-ReadmeBanner {
             $norm = ($px - $waveStartX) / ($width - $waveStartX)
             if ($norm -gt 1.0) { $norm = 1.0 }
             $envelope = [Math]::Sin($norm * [Math]::PI)
-            $py = 200.0 + ([Math]::Sin($px * $w.Freq + $w.Phase) * $w.Amp * $envelope)
+            $py = $centerY + ([Math]::Sin($px * $w.Freq + $w.Phase) * $w.Amp * $envelope)
             $pts.Add((New-Object System.Drawing.PointF([float]$px, [float]$py)))
         }
         $pen = New-Object System.Drawing.Pen($w.Color, [float]$w.Width)
@@ -284,9 +285,9 @@ function Save-ReadmeBanner {
     $subBrush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(255, 148, 163, 184))
     $tagBrush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(255, 56, 189, 248))
 
-    $g.DrawString("ju", $titleFont, $titleBrush, $textX, 94.0)
-    $g.DrawString("Local Voice Input & Audio Analysis Platform", $subFont, $subBrush, ($textX + 4.0), 192.0)
-    $g.DrawString("LOCAL GGUF WHISPER  |  SINGLE BINARY  |  WINDOWS & MACOS", $tagFont, $tagBrush, ($textX + 4.0), 238.0)
+    $g.DrawString("ju", $titleFont, $titleBrush, $textX, ($centerY - 106.0))
+    $g.DrawString("Local Voice Input & Audio Analysis Platform", $subFont, $subBrush, ($textX + 4.0), ($centerY - 8.0))
+    $g.DrawString("LOCAL GGUF WHISPER  |  SINGLE BINARY  |  WINDOWS & MACOS", $tagFont, $tagBrush, ($textX + 4.0), ($centerY + 38.0))
 
     $titleFont.Dispose()
     $subFont.Dispose()
