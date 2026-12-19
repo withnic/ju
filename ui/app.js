@@ -1716,7 +1716,7 @@
       if (server) {
         await saveLlamaServerPath();
       } else {
-        await (translation ? handleReloadTranslationModel() : handleReloadModel());
+        await (translation ? handleReloadTranslationModel(true) : handleReloadModel());
       }
     } catch (err) {
       status.textContent = (path ? "設定に失敗しました。 " : "インストールに失敗しました。 ") + String(err);
@@ -1771,7 +1771,7 @@
       });
       if (typeof selected === "string" && selected.length > 0) {
         input.value = selected;
-        await handleReloadTranslationModel();
+        await handleReloadTranslationModel(true);
       }
     } catch (err) {
       setFeedback("翻訳モデル選択失敗: " + String(err), true);
@@ -1796,7 +1796,7 @@
 
   async function saveLlamaServerPath() {
     if (document.getElementById("translation-model-path").value.trim()) {
-      await handleReloadTranslationModel();
+      await handleReloadTranslationModel(true);
       return;
     }
     const saved = await invoke("save_config", { config: collectConfigFromForm() });
@@ -1804,13 +1804,17 @@
     setFeedback("llama-server のパスを保存しました。続けて翻訳モデルを指定してください", false);
   }
 
-  async function handleReloadTranslationModel() {
+  async function handleReloadTranslationModel(saveOnlyForJapanese = false) {
     const btn = document.getElementById("reload-translation-model-btn");
     if (btn) btn.disabled = true;
     try {
       const payload = collectConfigFromForm();
       const saved = await invoke("save_config", { config: payload });
       applyConfigToForm(saved);
+      if (saveOnlyForJapanese && saved.default_language_output === "japanese_only") {
+        setFeedback("翻訳モデルの設定を保存しました", false);
+        return;
+      }
       setFeedback("翻訳モデルを読み込んでいます (llama-server 起動中)…", false);
       const res = await invoke("reload_translation_model");
       renderStatus(await invoke("get_status"));
@@ -1856,8 +1860,9 @@
     syncTranslationSectionVisibility();
 
     const nextMode = getLanguageOutputModeFromUi();
-    if (nextMode !== "japanese_only" && !state.translationModelLoaded) {
-      setFeedback("翻訳モデルを設定して「翻訳モデル再読込」または「設定を保存」を押してください", false);
+    if (nextMode !== "japanese_only" && !state.translationModelLoaded &&
+        !(state.config && String(state.config.translation_model_path || "").trim())) {
+      setFeedback("翻訳モデルのパスを設定してください", false);
       return;
     }
 

@@ -100,7 +100,7 @@
    * `pick_translation_model_file`（`.gguf` フィルタ）および必要に応じて `pick_llama_server_file` コマンドを追加する。
    * `AppStatus`: `translation_model_loaded: bool` および `default_language_output: LanguageOutputMode` を含め、トレイ切替時に設定画面の既定出力言語ドロップダウンを即時同期できるようにする。
    * `get_diagnostics`: `translation_model_loaded`、マスク済み `translation_model_path`、マスク済み `llama_server_path`、`default_language_output`、`translation_target_lang` を含め、認識本文・翻訳本文は含めない。
-   * `lib.rs` の起動時翻訳モデル初期ロードはバックグラウンドスレッドで非ブロッキング実行し、完了時に状態イベントを通知する。また `RunEvent::Exit` 時に `unload_translation_model()` を明示呼び出しする。
+   * `lib.rs` の起動時翻訳モデル初期ロードはバックグラウンドスレッドで非ブロッキング実行し、完了時に状態イベントを通知する。既定出力が「日本語のみ」の場合は起動時に翻訳モデルを読み込まない。翻訳が必要な発話でモデルが未ロードならその場で読み込み、既定出力が「日本語のみ」でモード別設定による翻訳の場合は処理後にアンロードする。また `RunEvent::Exit` 時に `unload_translation_model()` を明示呼び出しする。
 2. **タスクトレイメニュー（`tray.rs`）**:
    * 出力言語切替メニュー（「出力: 日本語のみ」「出力: 英語のみ」「出力: 日英同時」の `CheckMenuItem`）と「翻訳モデル再読込」を追加し、`CheckMenuItem` ハンドルを管理状態に保持して `set_default_language_output` / `save_config` の双方からチェック状態と UI 状態を双方向同期する。
    * 「終了」（`MENU_QUIT`）ハンドラでは `app.exit(0)` の前に `unload_translation_model()` を明示呼び出しする。

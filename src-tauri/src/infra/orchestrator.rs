@@ -426,16 +426,22 @@ impl Orchestrator {
     /// nor records errors / changes state on failure: the caller decides via
     /// [`Self::record_error_if_inactive`] so that an in-flight recording session started while
     /// `llama-server` was booting is never interrupted.
-    pub fn load_translation_model_quietly(
-        &self,
-        model_path: &str,
-        llama_server_path: Option<&str>,
-    ) -> JuResult<()> {
+    pub fn load_translation_model_quietly(&self) -> JuResult<()> {
         let mut engine = self
             .translation_engine
             .lock()
             .map_err(|_| JuError::InferenceError("translation engine lock poisoned".to_string()))?;
-        engine.load_model(model_path, llama_server_path)
+        let config = self.config();
+        if config.default_language_output == LanguageOutputMode::JapaneseOnly
+            || config.translation_model_path.trim().is_empty()
+            || engine.is_ready()
+        {
+            return Ok(());
+        }
+        engine.load_model(
+            &config.translation_model_path,
+            config.llama_server_path.as_deref(),
+        )
     }
 
     /// Records `message` as the last error and, only when the current state is `Idle` or
@@ -830,7 +836,23 @@ impl Orchestrator {
                 target_lang: target_lang.clone(),
             };
             let translate_res = match self.translation_engine.lock() {
-                Ok(engine) => engine.translate(&request),
+                Ok(mut engine) => (|| {
+                    let needs_load =
+                        !engine.is_ready() && !config.translation_model_path.trim().is_empty();
+                    if needs_load {
+                        engine.load_model(
+                            &config.translation_model_path,
+                            config.llama_server_path.as_deref(),
+                        )?;
+                    }
+                    let result = engine.translate(&request);
+                    if needs_load
+                        && self.config().default_language_output == LanguageOutputMode::JapaneseOnly
+                    {
+                        engine.unload_model();
+                    }
+                    result
+                })(),
                 Err(_) => Err(JuError::InferenceError(
                     "translation engine lock poisoned".to_string(),
                 )),

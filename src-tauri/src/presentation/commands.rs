@@ -323,8 +323,10 @@ impl AppController {
 
         self.orchestrator.update_config(new_config.clone())?;
 
-        if !prev.translation_model_path.trim().is_empty()
-            && new_config.translation_model_path.trim().is_empty()
+        if (!prev.translation_model_path.trim().is_empty()
+            && new_config.translation_model_path.trim().is_empty())
+            || (prev.default_language_output != LanguageOutputMode::JapaneseOnly
+                && new_config.default_language_output == LanguageOutputMode::JapaneseOnly)
         {
             self.orchestrator.unload_translation_model();
         }
@@ -427,18 +429,11 @@ impl AppController {
 
     /// Initial non-blocking startup load of the configured translation model.
     ///
-    /// Does nothing when `translation_model_path` is empty. On success, unrelated errors are
+    /// Skips loading for Japanese-only output or an empty model path. Unrelated errors are
     /// kept as they are (nothing stale is restored either). On failure, the masked error is
     /// recorded, and the state moves to `Error` only when no recording session is active.
     pub fn load_translation_model_on_startup(&self) -> JuResult<()> {
-        let config = self.orchestrator.config();
-        let model_path = config.translation_model_path;
-        if model_path.trim().is_empty() {
-            return Ok(());
-        }
-        let res = self
-            .orchestrator
-            .load_translation_model_quietly(&model_path, config.llama_server_path.as_deref());
+        let res = self.orchestrator.load_translation_model_quietly();
         if let Err(err) = &res {
             self.orchestrator
                 .record_error_if_inactive(mask_sensitive_text(&err.to_string(), &self.home_dirs));
@@ -463,24 +458,22 @@ impl AppController {
         res.map(|_| ())
     }
 
-    /// Stops the `llama-server` child process and releases the translation model, then
-    /// switches the global `default_language_output` back to [`LanguageOutputMode::JapaneseOnly`]
-    /// (persisted to `config.json`) so the next recording does not fail on a missing model.
+    /// Persists Japanese-only output before stopping the translation server so that startup
+    /// cannot reopen the model after this command completes.
     ///
     /// Per-mode `mode_behaviors` overrides are intentionally left untouched.
     /// Returns the (possibly updated) active configuration.
     pub fn unload_translation_model(&self) -> JuResult<AppConfig> {
-        self.orchestrator.unload_translation_model();
         let mut config = self.orchestrator.config();
-        if config.default_language_output == LanguageOutputMode::JapaneseOnly {
-            return Ok(config);
+        if config.default_language_output != LanguageOutputMode::JapaneseOnly {
+            config.default_language_output = LanguageOutputMode::JapaneseOnly;
+            if let Err(err) = self.orchestrator.update_config(config.clone()) {
+                self.orchestrator
+                    .record_error(mask_sensitive_text(&err.to_string(), &self.home_dirs));
+                return Err(err);
+            }
         }
-        config.default_language_output = LanguageOutputMode::JapaneseOnly;
-        if let Err(err) = self.orchestrator.update_config(config.clone()) {
-            self.orchestrator
-                .record_error(mask_sensitive_text(&err.to_string(), &self.home_dirs));
-            return Err(err);
-        }
+        self.orchestrator.unload_translation_model();
         Ok(config)
     }
 
@@ -492,6 +485,9 @@ impl AppController {
 
     /// Updates and persists the global default [`LanguageOutputMode`].
     pub fn set_default_language_output(&self, mode: LanguageOutputMode) -> JuResult<AppConfig> {
+        if mode == LanguageOutputMode::JapaneseOnly {
+            return self.unload_translation_model();
+        }
         let mut updated = self.orchestrator.config();
         updated.default_language_output = mode;
         self.orchestrator.update_config(updated.clone())?;

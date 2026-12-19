@@ -343,13 +343,18 @@ fn scenario4_empty_after_filler_removal_skips_translation() {
 
 #[tokio::test]
 async fn scenario5_unloaded_or_failing_translation_stops_all_output() {
-    // Part A: translation model not loaded.
+    // Part A: translation requested without a configured model.
     let h = build(Options {
         translation_loaded: false,
         runtime_handle: Some(tokio::runtime::Handle::current()),
         ..Options::default()
     });
     h.configure(LanguageOutputMode::BilingualJaEn, OutputDestination::Both);
+    let mut cfg = h.controller.get_config();
+    cfg.translation_model_path.clear();
+    h.orchestrator
+        .update_config(cfg)
+        .expect("remove model path");
     assert!(!h.controller.get_status().translation_model_loaded);
 
     let err = h.run_once().expect_err("unloaded translation must fail");
@@ -528,7 +533,7 @@ fn startup_translation_load_failure_does_not_interrupt_active_recording() {
         ..Options::default()
     });
     h.configure(
-        LanguageOutputMode::JapaneseOnly,
+        LanguageOutputMode::BilingualJaEn,
         OutputDestination::ActiveWindowPaste,
     );
     let mut cfg = h.controller.get_config();
@@ -537,6 +542,7 @@ fn startup_translation_load_failure_does_not_interrupt_active_recording() {
         .join("missing-plamo.gguf")
         .to_string_lossy()
         .into_owned();
+    cfg.mode_behaviors[0].language_output = LanguageOutputMode::JapaneseOnly;
     h.orchestrator.update_config(cfg).expect("set path");
 
     // Failure while recording: only last_error is recorded, the session keeps going.
@@ -566,6 +572,7 @@ fn startup_translation_load_success_keeps_unrelated_errors_without_restoring_res
     });
     let mut cfg = h.controller.get_config();
     cfg.translation_model_path = h.write_gguf("plamo-3-translate.gguf");
+    cfg.default_language_output = LanguageOutputMode::BilingualJaEn;
     h.orchestrator.update_config(cfg).expect("set path");
 
     // An unresolved, unrelated startup error stays visible after a successful load.
@@ -587,4 +594,36 @@ fn startup_translation_load_success_keeps_unrelated_errors_without_restoring_res
         .expect("startup load");
     assert_eq!(h.controller.get_status().last_error, None);
     assert_eq!(h.orchestrator.state(), AppState::Idle);
+}
+
+#[test]
+fn japanese_output_keeps_translation_stopped_on_startup() {
+    let h = build(Options::default());
+    h.configure(
+        LanguageOutputMode::BilingualJaEn,
+        OutputDestination::ActiveWindowPaste,
+    );
+
+    let stopped = h
+        .controller
+        .set_default_language_output(LanguageOutputMode::JapaneseOnly)
+        .expect("stop translation");
+    assert!(!stopped.translation_model_path.is_empty());
+    assert_eq!(
+        h.storage.load_or_init_config().expect("saved config"),
+        stopped
+    );
+    h.controller
+        .load_translation_model_on_startup()
+        .expect("startup");
+    assert!(!h.controller.get_status().translation_model_loaded);
+
+    h.controller
+        .set_default_language_output(LanguageOutputMode::BilingualJaEn)
+        .expect("enable translation");
+    assert!(matches!(
+        h.run_once().expect("translate on demand"),
+        PipelineRunOutcome::Completed { .. }
+    ));
+    assert!(h.controller.get_status().translation_model_loaded);
 }
