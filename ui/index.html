@@ -140,6 +140,13 @@
                 <button id="reload-model-btn" type="button" class="btn btn--secondary">モデル再読込</button>
               </div>
             </label>
+            <label class="field" for="whisper-device-select">
+              <span>音声認識に使うデバイス</span>
+              <select id="whisper-device-select">
+                <option value="auto">自動（対応 GPU を優先）</option>
+                <option value="cpu">CPU</option>
+              </select>
+            </label>
             <p id="model-status-text" class="hint">モデル状態: 未読込</p>
           </div>
         </div>

@@ -1025,16 +1025,17 @@ pub async fn install_model(
 }
 
 #[tauri::command]
-pub fn reload_model(
+pub async fn reload_model(
     app: AppHandle,
     controller: State<'_, Arc<AppController>>,
 ) -> Result<ReloadModelResult, String> {
-    let res = controller.reload_model().map_err(|err| {
-        emit_status_events(&app, &controller);
-        map_cmd_err(err, controller.home_dirs())
-    })?;
+    let worker = Arc::clone(&controller);
+    let joined = tauri::async_runtime::spawn_blocking(move || worker.reload_model()).await;
     emit_status_events(&app, &controller);
-    Ok(res)
+    match joined {
+        Ok(res) => res.map_err(|err| map_cmd_err(err, controller.home_dirs())),
+        Err(err) => Err(format!("speech model reload task failed: {err}")),
+    }
 }
 
 #[tauri::command]

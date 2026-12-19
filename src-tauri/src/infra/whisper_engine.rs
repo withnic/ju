@@ -1,10 +1,65 @@
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+#[cfg(feature = "real-whisper")]
+use std::time::{Duration, Instant};
 
+#[cfg(feature = "real-whisper")]
+use ju_core::features::audio::service::TARGET_SAMPLE_RATE_HZ;
+use ju_core::features::config::model::WhisperDevice;
 use ju_core::shared::error::{JuError, JuResult};
 
 use crate::infra::storage::validate_existing_file_path;
+
+#[cfg(feature = "real-whisper")]
+const WHISPER_BASE_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[cfg(all(target_os = "windows", feature = "cuda"))]
+fn preferred_cuda_device(model_size: u64) -> Option<i32> {
+    const COMPUTE_CAPABILITY_MAJOR: i32 = 75; // cudaDevAttrComputeCapabilityMajor
+    const MIN_COMPUTE_CAPABILITY_MAJOR: i32 = 7;
+    const WORKSPACE_VRAM_BYTES: u64 = 1024 * 1024 * 1024;
+
+    extern "system" {
+        fn cudaGetDeviceCount(count: *mut i32) -> i32;
+        fn cudaDeviceGetAttribute(value: *mut i32, attribute: i32, device: i32) -> i32;
+        fn cudaSetDevice(device: i32) -> i32;
+        fn cudaMemGetInfo(free: *mut usize, total: *mut usize) -> i32;
+    }
+
+    let mut count = 0;
+    // CUDA returns an error if the driver is missing or unusable.
+    if unsafe { cudaGetDeviceCount(&mut count) } != 0 {
+        return None;
+    }
+    let required = model_size.saturating_add(WORKSPACE_VRAM_BYTES);
+    (0..count)
+        .filter_map(|device| {
+            let mut capability = 0;
+            if unsafe { cudaDeviceGetAttribute(&mut capability, COMPUTE_CAPABILITY_MAJOR, device) }
+                != 0
+                || capability < MIN_COMPUTE_CAPABILITY_MAJOR
+            {
+                return None;
+            }
+            let (mut free, mut total) = (0, 0);
+            if unsafe { cudaSetDevice(device) } != 0
+                || unsafe { cudaMemGetInfo(&mut free, &mut total) } != 0
+                || (free as u64) < required
+            {
+                return None;
+            }
+            Some((device, free))
+        })
+        .max_by_key(|&(_, free)| free)
+        .map(|(device, _)| device)
+}
+
+#[cfg(feature = "real-whisper")]
+unsafe extern "C" fn whisper_deadline_reached(user_data: *mut std::ffi::c_void) -> bool {
+    // The caller keeps the immutable deadline alive throughout the synchronous inference.
+    Instant::now() >= unsafe { *user_data.cast::<Instant>() }
+}
 
 /// Normalizes a canonical filesystem path into a native path string acceptable by C/C++ `fopen`.
 ///
@@ -76,6 +131,8 @@ pub struct TranscriptionOutput {
 
 /// Abstraction over GGUF Whisper model loading and inference.
 pub trait WhisperEngine: Send + Sync {
+    fn set_device_preference(&mut self, _device: WhisperDevice) {}
+
     /// Validates and loads the GGUF model at `model_path`, keeping it resident.
     fn load_model(&mut self, model_path: &str) -> JuResult<ComputeBackend>;
 
@@ -136,6 +193,7 @@ pub trait WhisperEngine: Send + Sync {
 pub struct WhisperRsEngine {
     loaded_path: Option<PathBuf>,
     backend: Option<ComputeBackend>,
+    device: WhisperDevice,
     #[cfg(feature = "real-whisper")]
     context: Option<whisper_rs::WhisperContext>,
 }
@@ -146,6 +204,7 @@ impl WhisperRsEngine {
         Self {
             loaded_path: None,
             backend: None,
+            device: WhisperDevice::Auto,
             #[cfg(feature = "real-whisper")]
             context: None,
         }
@@ -160,28 +219,40 @@ impl Default for WhisperRsEngine {
 
 #[cfg(feature = "real-whisper")]
 impl WhisperRsEngine {
-    fn preferred_gpu_backend() -> Option<ComputeBackend> {
+    fn preferred_gpu(model_path: &Path) -> Option<(ComputeBackend, i32)> {
         #[cfg(all(target_os = "windows", feature = "cuda"))]
         {
-            return Some(ComputeBackend::Cuda);
+            let model_size = std::fs::metadata(model_path).ok()?.len();
+            preferred_cuda_device(model_size).map(|device| (ComputeBackend::Cuda, device))
         }
         #[cfg(all(target_os = "macos", feature = "metal"))]
         {
-            return Some(ComputeBackend::Metal);
+            let _ = model_path;
+            Some((ComputeBackend::Metal, 0))
         }
-        #[allow(unreachable_code)]
-        None
+        #[cfg(not(any(
+            all(target_os = "windows", feature = "cuda"),
+            all(target_os = "macos", feature = "metal")
+        )))]
+        {
+            let _ = model_path;
+            None
+        }
     }
 
     fn load_context_with_fallback(
         canonical_str: &str,
+        gpu: Option<(ComputeBackend, i32)>,
     ) -> JuResult<(whisper_rs::WhisperContext, ComputeBackend)> {
         use whisper_rs::{WhisperContext, WhisperContextParameters};
 
-        if let Some(gpu_backend) = Self::preferred_gpu_backend() {
+        if let Some((gpu_backend, device_index)) = gpu {
             let mut gpu_params = WhisperContextParameters::default();
-            gpu_params.use_gpu(true);
-            if let Ok(ctx) = WhisperContext::new_with_params(canonical_str, gpu_params) {
+            gpu_params.use_gpu(true).gpu_device(device_index);
+            if let Some(ctx) = WhisperContext::new_with_params(canonical_str, gpu_params)
+                .ok()
+                .filter(|ctx| ctx.create_state().is_ok())
+            {
                 return Ok((ctx, gpu_backend));
             }
         }
@@ -196,6 +267,10 @@ impl WhisperRsEngine {
 }
 
 impl WhisperEngine for WhisperRsEngine {
+    fn set_device_preference(&mut self, device: WhisperDevice) {
+        self.device = device;
+    }
+
     fn load_model(&mut self, model_path: &str) -> JuResult<ComputeBackend> {
         let canonical = validate_existing_file_path(model_path, "model_path")?;
 
@@ -203,7 +278,11 @@ impl WhisperEngine for WhisperRsEngine {
         {
             inspect_model_header(&canonical)?;
             let native_path = normalize_native_path(&canonical);
-            let (ctx, backend) = Self::load_context_with_fallback(&native_path)?;
+            let gpu = match self.device {
+                WhisperDevice::Auto => Self::preferred_gpu(&canonical),
+                WhisperDevice::Cpu => None,
+            };
+            let (ctx, backend) = Self::load_context_with_fallback(&native_path, gpu)?;
             self.context = Some(ctx);
             self.loaded_path = Some(canonical);
             self.backend = Some(backend);
@@ -274,7 +353,23 @@ impl WhisperEngine for WhisperRsEngine {
             params.set_print_realtime(false);
             params.set_print_timestamps(false);
 
-            state.full(params, pcm_16khz_mono).map_err(|err| {
+            let audio_duration = Duration::from_secs_f64(
+                pcm_16khz_mono.len() as f64 / f64::from(TARGET_SAMPLE_RATE_HZ),
+            );
+            let deadline = Instant::now() + WHISPER_BASE_TIMEOUT + audio_duration;
+            // whisper.cpp calls the callback synchronously and does not retain the deadline.
+            unsafe {
+                params.set_abort_callback(Some(whisper_deadline_reached));
+                params
+                    .set_abort_callback_user_data(std::ptr::from_ref(&deadline).cast_mut().cast());
+            }
+            let result = state.full(params, pcm_16khz_mono);
+            if Instant::now() >= deadline {
+                return Err(JuError::InferenceError(
+                    "音声認識がタイムアウトしました".to_string(),
+                ));
+            }
+            result.map_err(|err| {
                 JuError::InferenceError(format!("Whisper inference failed: {err}"))
             })?;
 

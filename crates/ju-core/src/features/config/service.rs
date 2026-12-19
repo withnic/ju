@@ -274,8 +274,21 @@ pub fn serialize_history_json(records: &[TranscriptionRecord]) -> JuResult<Strin
 mod tests {
     use super::*;
     use crate::features::config::model::{
-        BadgePosition, LanguageOutputMode, OutputDestination, RecordingTriggerMode,
+        BadgePosition, LanguageOutputMode, OutputDestination, RecordingTriggerMode, WhisperDevice,
     };
+
+    #[test]
+    fn whisper_device_defaults_to_auto_and_preserves_cpu_selection() {
+        let legacy = parse_config_json(r#"{ "model_path": "model.bin" }"#).expect("legacy");
+        assert_eq!(legacy.whisper_device, WhisperDevice::Auto);
+
+        let config = AppConfig {
+            whisper_device: WhisperDevice::Cpu,
+            ..legacy
+        };
+        let json = serde_json::to_string(&config).expect("serialize config");
+        assert_eq!(parse_config_json(&json).expect("parse config"), config);
+    }
 
     #[test]
     fn badge_drag_position_is_optional_and_round_trips() {

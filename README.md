@@ -109,6 +109,8 @@ UI・アイコンをすべて内蔵した **インストール不要の単体 `.
 | `metal` | macOS Metal GPU 推論を有効化 |
 | `none` | ネイティブ C++/CUDA 依存なしの UI・設定・パイプライン動作確認用スタブビルド |
 
+設定の「音声認識に使うデバイス」は既定で「自動」です。CUDA ビルドでは、モデルと推論用の空き VRAM がある NVIDIA GPU を優先します。「CPU」を選ぶと CPU で認識します。GitHub Releases の Windows 標準ビルドは CPU 推論に対応しています。CUDA を使う Windows PC では、以下の CUDA 対応ビルドを使用します。
+
 ```powershell
 # 例: CPU のみの自己完結型単体バイナリをビルド（CUDA DLL なし）
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-windows.ps1 -Target portable -Features real-whisper

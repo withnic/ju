@@ -100,11 +100,21 @@ impl Default for ModeBehavior {
     }
 }
 
+/// Device preference for Whisper speech recognition.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum WhisperDevice {
+    #[default]
+    Auto,
+    Cpu,
+}
+
 /// Persistent application configuration stored in `config.json`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct AppConfig {
     pub model_path: String,
+    pub whisper_device: WhisperDevice,
     /// Path to the PLaMo 3 Translate GGUF model (empty = not configured).
     pub translation_model_path: String,
     /// Optional explicit `llama-server` executable path (`None` = auto-detect).
@@ -152,6 +162,7 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             model_path: String::new(),
+            whisper_device: WhisperDevice::default(),
             translation_model_path: String::new(),
             llama_server_path: None,
             glossary_path: String::new(),

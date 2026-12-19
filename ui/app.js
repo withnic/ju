@@ -589,6 +589,7 @@
     document.getElementById("startup-enabled").checked = Boolean(cfg.startup_enabled);
     renderBadgePositionSelect(cfg);
     document.getElementById("model-path").value = cfg.model_path || "";
+    document.getElementById("whisper-device-select").value = cfg.whisper_device || "auto";
     document.getElementById("translation-model-path").value = cfg.translation_model_path || "";
     document.getElementById("llama-server-path").value = cfg.llama_server_path || "";
     renderInstallButtons();
@@ -670,6 +671,7 @@
       base.badge_drag_position = null;
     }
     base.model_path = document.getElementById("model-path").value.trim();
+    base.whisper_device = document.getElementById("whisper-device-select").value;
     base.translation_model_path = document.getElementById("translation-model-path").value.trim();
     const llamaServerPath = document.getElementById("llama-server-path").value.trim();
     base.llama_server_path = llamaServerPath ? llamaServerPath : null;
@@ -1644,10 +1646,15 @@
     state.autoSavePending = false;
     setFeedback("保存中…", false);
     const prevGlossaryPath = state.config.glossary_path || "";
+    const prevWhisperDevice = state.config.whisper_device;
     const prevKeepLog = isKeepLogOn(state.config);
     try {
       const saved = await invoke("save_config", { config: payload });
       state.config = JSON.parse(JSON.stringify(saved));
+      if (saved.model_path && saved.whisper_device !== prevWhisperDevice) {
+        setFeedback("音声認識モデルを読み込んでいます…", false);
+        await invoke("reload_model");
+      }
       renderInstallButtons();
       if ((saved.glossary_path || "") !== prevGlossaryPath) {
         await loadGlossarySummary();
@@ -2165,6 +2172,7 @@
       "default-output-destination",
       "allow-external-endpoints",
       "model-path",
+      "whisper-device-select",
       "translation-model-path",
       "llama-server-path",
       "glossary-path",

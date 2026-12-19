@@ -342,6 +342,7 @@ impl Orchestrator {
                 .whisper_engine
                 .lock()
                 .map_err(|_| JuError::InferenceError("whisper engine lock poisoned".to_string()))?;
+            engine.set_device_preference(self.config().whisper_device);
             let result = engine.load_model(model_path);
             self.update_whisper_model_status(&*engine);
             result
@@ -365,6 +366,7 @@ impl Orchestrator {
             .whisper_engine
             .lock()
             .map_err(|_| JuError::InferenceError("whisper engine lock poisoned".to_string()))?;
+        engine.set_device_preference(self.config().whisper_device);
         let result = engine.load_model(model_path);
         self.update_whisper_model_status(&*engine);
         result
@@ -377,6 +379,7 @@ impl Orchestrator {
                 .whisper_engine
                 .lock()
                 .map_err(|_| JuError::InferenceError("whisper engine lock poisoned".to_string()))?;
+            engine.set_device_preference(self.config().whisper_device);
             let result = engine.reload_model();
             self.update_whisper_model_status(&*engine);
             result
