@@ -229,6 +229,13 @@
       }
     }
 
+    const buildVersion = document.getElementById("build-version");
+    if (buildVersion && status.app_version) {
+      buildVersion.textContent = "v" + status.app_version + " (" +
+        (status.build_commit || "コミット不明") + ")";
+      buildVersion.hidden = false;
+    }
+
     const modelText = document.getElementById("model-status-text");
     if (modelText) {
       const whisperLoaded = Boolean(status.model_loaded);

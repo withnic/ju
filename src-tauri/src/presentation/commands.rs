@@ -83,6 +83,8 @@ pub struct ReloadTranslationModelResult {
 /// Current runtime status and accessibility guidance exposed to the UI.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppStatus {
+    pub app_version: String,
+    pub build_commit: Option<String>,
     pub state: AppState,
     pub badge: BadgeViewModel,
     pub target_os: String,
@@ -931,6 +933,8 @@ impl AppController {
             .map(|msg| mask_sensitive_text(&msg, &self.home_dirs));
 
         AppStatus {
+            app_version: env!("CARGO_PKG_VERSION").to_owned(),
+            build_commit: option_env!("JU_BUILD_COMMIT").map(str::to_owned),
             state,
             badge,
             target_os: target_os_label,
