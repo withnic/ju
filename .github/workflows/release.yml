@@ -102,7 +102,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: release-${{ matrix.name }}-rust${{ env.RUST_TOOLCHAIN }}
+          key: release-${{ matrix.name }}-rust${{ env.RUST_TOOLCHAIN }}${{ runner.os == 'Windows' && '-avx2' || '' }}
           cache-bin: "false"
 
       - name: Install the pinned Tauri CLI
@@ -126,6 +126,11 @@ jobs:
       - name: Build the Windows installer and portable exe
         if: runner.os == 'Windows'
         shell: pwsh
+        env:
+          # Keep ggml on AVX2 even when the runner supports AVX-512.
+          GGML_NATIVE: "OFF"
+          GGML_AVX2: "ON"
+          GGML_AVX512: "OFF"
         run: |
           ./scripts/build-windows.ps1 -Target installer -Features real-whisper
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
