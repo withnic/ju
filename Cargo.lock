@@ -2366,7 +2366,7 @@ dependencies = [
 
 [[package]]
 name = "ju"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "arboard",
  "cpal",
@@ -2394,7 +2394,7 @@ dependencies = [
 
 [[package]]
 name = "ju-core"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "serde",
  "serde_json",
