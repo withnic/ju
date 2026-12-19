@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -57,6 +57,7 @@ pub struct AppCandidates {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "state")]
 pub enum AppState {
+    Preparing,
     Idle,
     Recording {
         active_app: String,
@@ -115,6 +116,7 @@ pub struct Orchestrator {
     audio_capture: Arc<Mutex<dyn AudioCapture>>,
     audio_playback: Arc<Mutex<dyn AudioPlayback>>,
     whisper_engine: Arc<Mutex<dyn WhisperEngine>>,
+    whisper_model_status: RwLock<(Option<PathBuf>, Option<ComputeBackend>)>,
     translation_engine: Arc<Mutex<dyn TranslationEngine>>,
     os_adapter: Arc<dyn OsAdapter>,
     endpoint_client: Arc<dyn EndpointClient>,
@@ -154,24 +156,23 @@ impl Orchestrator {
         runtime_handle: Option<tokio::runtime::Handle>,
     ) -> JuResult<Self> {
         validate_config(&initial_config)?;
-        if initial_config.pre_recording_enabled {
-            audio_capture
-                .lock()
-                .unwrap_or_else(|err| err.into_inner())
-                .configure_pre_recording(
-                    initial_config.input_device_name.as_deref(),
-                    initial_config.pre_recording_seconds,
-                );
-        }
         let trigger_mode = initial_config.trigger_mode.clone();
         let training = TrainingStore::new(storage.base_dir());
         let glossary_editor =
             GlossaryEditor::new(storage.base_dir().join(GLOSSARY_BACKUP_DIR_NAME));
+        let whisper_model_status = {
+            let engine = whisper_engine.lock().unwrap_or_else(|err| err.into_inner());
+            (
+                engine.loaded_model_path().map(Path::to_path_buf),
+                engine.active_backend(),
+            )
+        };
         Ok(Self {
             storage,
             audio_capture,
             audio_playback: Arc::new(Mutex::new(CpalAudioPlayback::new())),
             whisper_engine,
+            whisper_model_status: RwLock::new(whisper_model_status),
             translation_engine,
             os_adapter,
             endpoint_client,
@@ -208,6 +209,34 @@ impl Orchestrator {
         };
         for listener in listeners {
             listener(state.clone());
+        }
+    }
+
+    pub(crate) fn begin_startup(&self) {
+        self.set_state(AppState::Preparing);
+    }
+
+    pub(crate) fn prepare_startup_audio(&self) -> JuResult<()> {
+        let mut capture = self
+            .audio_capture
+            .lock()
+            .map_err(|_| JuError::AudioError("audio capture lock poisoned".to_string()))?;
+        let config = self.config();
+        if config.pre_recording_enabled {
+            capture.configure_pre_recording(
+                config.input_device_name.as_deref(),
+                config.pre_recording_seconds,
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finish_startup(&self) {
+        if matches!(self.state(), AppState::Preparing) {
+            let state = self
+                .last_error()
+                .map_or(AppState::Idle, |message| AppState::Error { message });
+            self.set_state(state);
         }
     }
 
@@ -272,7 +301,8 @@ impl Orchestrator {
             } else {
                 0
             };
-            capture.configure_pre_recording(new_config.input_device_name.as_deref(), seconds);
+            let _ =
+                capture.configure_pre_recording(new_config.input_device_name.as_deref(), seconds);
             *self.config.write().unwrap_or_else(|err| err.into_inner()) = new_config;
         }
         if let Ok(mut adapter) = self.hotkey_adapter.lock() {
@@ -312,7 +342,9 @@ impl Orchestrator {
                 .whisper_engine
                 .lock()
                 .map_err(|_| JuError::InferenceError("whisper engine lock poisoned".to_string()))?;
-            engine.load_model(model_path)
+            let result = engine.load_model(model_path);
+            self.update_whisper_model_status(&*engine);
+            result
         };
         match res {
             Ok(backend) => {
@@ -333,7 +365,9 @@ impl Orchestrator {
             .whisper_engine
             .lock()
             .map_err(|_| JuError::InferenceError("whisper engine lock poisoned".to_string()))?;
-        engine.load_model(model_path)
+        let result = engine.load_model(model_path);
+        self.update_whisper_model_status(&*engine);
+        result
     }
 
     /// Reloads the currently configured Whisper GGUF model from disk.
@@ -343,7 +377,9 @@ impl Orchestrator {
                 .whisper_engine
                 .lock()
                 .map_err(|_| JuError::InferenceError("whisper engine lock poisoned".to_string()))?;
-            engine.reload_model()
+            let result = engine.reload_model();
+            self.update_whisper_model_status(&*engine);
+            result
         };
         match res {
             Ok(backend) => {
@@ -526,16 +562,32 @@ impl Orchestrator {
         self.os_adapter.set_startup_enabled(enabled, exe_path)
     }
 
+    fn update_whisper_model_status(&self, engine: &dyn WhisperEngine) {
+        *self
+            .whisper_model_status
+            .write()
+            .unwrap_or_else(|err| err.into_inner()) = (
+            engine.loaded_model_path().map(Path::to_path_buf),
+            engine.active_backend(),
+        );
+    }
+
+    /// Returns the loaded model path and backend without waiting for inference.
+    pub fn whisper_model_status(&self) -> (Option<PathBuf>, Option<ComputeBackend>) {
+        self.whisper_model_status
+            .read()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone()
+    }
+
     /// Returns the canonical path of the currently loaded Whisper model, if any.
-    pub fn loaded_model_path(&self) -> Option<std::path::PathBuf> {
-        let engine = self.whisper_engine.lock().ok()?;
-        engine.loaded_model_path().map(Path::to_path_buf)
+    pub fn loaded_model_path(&self) -> Option<PathBuf> {
+        self.whisper_model_status().0
     }
 
     /// Returns the active compute backend of the currently loaded Whisper model, if any.
     pub fn active_backend(&self) -> Option<ComputeBackend> {
-        let engine = self.whisper_engine.lock().ok()?;
-        engine.active_backend()
+        self.whisper_model_status().1
     }
 
     /// Returns the host operating system family reported by [`OsAdapter`].
@@ -563,6 +615,10 @@ impl Orchestrator {
         &self,
         event: HotkeyKeyEvent,
     ) -> JuResult<Option<PipelineRunOutcome>> {
+        if matches!(self.state(), AppState::Preparing) {
+            return Ok(None);
+        }
+
         let action = {
             let mut adapter = self
                 .hotkey_adapter

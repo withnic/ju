@@ -358,6 +358,9 @@ impl AppController {
 
     /// Loads or reloads the configured Whisper GGUF model.
     pub fn reload_model(&self) -> JuResult<ReloadModelResult> {
+        if matches!(self.orchestrator.state(), AppState::Preparing) {
+            return Err(JuError::InferenceError("音声入力を準備中です".to_string()));
+        }
         let model_path = self.orchestrator.config().model_path;
         if model_path.trim().is_empty() {
             let msg = "model_path is empty; specify a GGUF file before reloading".to_string();
@@ -920,8 +923,8 @@ impl AppController {
             }
         };
 
-        let model_backend = self.orchestrator.active_backend();
-        let model_loaded = self.orchestrator.loaded_model_path().is_some();
+        let (model_path, model_backend) = self.orchestrator.whisper_model_status();
+        let model_loaded = model_path.is_some();
         let translation_model_loaded = self.orchestrator.is_translation_model_loaded();
         let default_language_output = self.orchestrator.config().default_language_output;
         let last_error = self

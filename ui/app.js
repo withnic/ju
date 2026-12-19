@@ -230,13 +230,15 @@
     const modelText = document.getElementById("model-status-text");
     if (modelText) {
       const whisperLoaded = Boolean(status.model_loaded);
-      if (whisperLoaded) {
+      if (status.badge?.kind === "preparing") {
+        modelText.textContent = "モデルと音声入力を準備中…";
+      } else if (whisperLoaded) {
         const backend = status.model_backend ? String(status.model_backend).toUpperCase() : "UNKNOWN";
         modelText.textContent = "モデル状態: OK — 読込済み (" + backend + ")";
       } else {
         modelText.textContent = "モデル状態: 未読込（「参照…」で選択するか「モデル再読込」を押してください）";
       }
-      modelText.classList.toggle("status-text--loaded", whisperLoaded);
+      modelText.classList.toggle("status-text--loaded", whisperLoaded && status.badge?.kind !== "preparing");
     }
 
     const loaded = Boolean(status.translation_model_loaded);

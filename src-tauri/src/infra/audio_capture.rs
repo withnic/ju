@@ -35,7 +35,13 @@ pub trait AudioCapture: Send + Sync {
     fn start_recording(&mut self, device_name: Option<&str>) -> JuResult<()>;
 
     /// Updates idle buffering for the selected device, with zero disabling it.
-    fn configure_pre_recording(&mut self, _device_name: Option<&str>, _seconds: u32) {}
+    fn configure_pre_recording(
+        &mut self,
+        _device_name: Option<&str>,
+        _seconds: u32,
+    ) -> JuResult<()> {
+        Ok(())
+    }
 
     /// Stops capturing audio and returns normalized 16kHz mono `f32` PCM samples.
     fn stop_recording(&mut self) -> JuResult<RecordedAudio>;
@@ -165,10 +171,11 @@ impl CpalAudioCapture {
         Self::default()
     }
 
-    fn prepare_idle(&mut self) {
+    fn prepare_idle(&mut self) -> JuResult<()> {
         if let Some((device, seconds)) = &self.pre_recording {
-            self.session = open_capture(device.clone(), Some(*seconds)).ok();
+            self.session = Some(open_capture(device.clone(), Some(*seconds))?);
         }
+        Ok(())
     }
 }
 
@@ -361,15 +368,18 @@ impl AudioCapture for CpalAudioCapture {
         })?
     }
 
-    fn configure_pre_recording(&mut self, device_name: Option<&str>, seconds: u32) {
+    fn configure_pre_recording(&mut self, device_name: Option<&str>, seconds: u32) -> JuResult<()> {
         let requested = (seconds > 0).then(|| (device_name.map(str::to_owned), seconds));
         if requested != self.pre_recording {
             self.pre_recording = requested;
             if !self.recording {
                 self.session = None;
-                self.prepare_idle();
             }
         }
+        if !self.recording && self.session.is_none() {
+            self.prepare_idle()?;
+        }
+        Ok(())
     }
 
     fn start_recording(&mut self, device_name: Option<&str>) -> JuResult<()> {
@@ -428,7 +438,7 @@ impl AudioCapture for CpalAudioCapture {
             self.session = Some(session);
         } else {
             drop(session);
-            self.prepare_idle();
+            let _ = self.prepare_idle();
         }
 
         if let Some(err) = stream_error {

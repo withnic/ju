@@ -7,6 +7,7 @@
 
   const KIND_CLASSES = [
     "badge--idle",
+    "badge--preparing",
     "badge--recording",
     "badge--transcribing",
     "badge--outputting",

@@ -7,7 +7,7 @@ pub use ju_core;
 
 use std::cell::RefCell;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
 use global_hotkey::GlobalHotKeyEvent;
@@ -23,8 +23,8 @@ use crate::infra::glossary_watcher::{
 use crate::infra::http_client::ReqwestEndpointClient;
 use crate::infra::orchestrator::{AppState, Orchestrator};
 use crate::infra::os_adapter::{
-    from_global_hotkey_state, parse_hotkey_binding, GlobalHotkeyRegistrar, NativeOsAdapter,
-    TokioDelayScheduler, AUTOSTART_ARG,
+    from_global_hotkey_state, parse_hotkey_binding, GlobalHotkeyRegistrar, HotkeyKeyEvent,
+    NativeOsAdapter, TokioDelayScheduler, AUTOSTART_ARG,
 };
 use crate::infra::storage::{validate_existing_file_path, AppStorage};
 use crate::infra::translation_engine::LlamaServerTranslationEngine;
@@ -57,6 +57,7 @@ thread_local! {
 struct TauriHotkeyReloader {
     app: AppHandle,
     orchestrator: Arc<Orchestrator>,
+    hotkey_events: mpsc::Sender<HotkeyKeyEvent>,
     home_dirs: Vec<String>,
 }
 
@@ -64,6 +65,7 @@ impl HotkeyReloader for TauriHotkeyReloader {
     fn register_hotkey(&self, spec: &str) -> JuResult<()> {
         parse_hotkey_binding(spec)?;
         let spec_owned = spec.to_string();
+        let hotkey_events = self.hotkey_events.clone();
         let app = self.app.clone();
         let orchestrator = Arc::clone(&self.orchestrator);
         let home_dirs = self.home_dirs.clone();
@@ -72,10 +74,9 @@ impl HotkeyReloader for TauriHotkeyReloader {
                 let res = MAIN_HOTKEY_REGISTRAR.with(|slot| -> JuResult<()> {
                     let mut guard = slot.borrow_mut();
                     if guard.is_none() {
-                        let orch_for_hook = Arc::clone(&orchestrator);
                         *guard = Some(GlobalHotkeyRegistrar::new()?.with_modifier_callback(
                             Arc::new(move |ev| {
-                                let _ = orch_for_hook.handle_hotkey_event(ev);
+                                let _ = hotkey_events.send(ev);
                             }),
                         ));
                     }
@@ -143,14 +144,28 @@ impl GlossaryReloader for TauriGlossaryReloader {
     }
 }
 
-fn spawn_hotkey_event_listener(orchestrator: Arc<Orchestrator>) {
+fn spawn_hotkey_event_listener(orchestrator: Arc<Orchestrator>) -> mpsc::Sender<HotkeyKeyEvent> {
+    let (events, receiver) = mpsc::channel();
     std::thread::spawn(move || {
-        let receiver = GlobalHotKeyEvent::receiver();
         while let Ok(event) = receiver.recv() {
-            let key_event = from_global_hotkey_state(event.state);
-            let _ = orchestrator.handle_hotkey_event(key_event);
+            if orchestrator.loaded_model_path().is_none() {
+                continue;
+            }
+            let _ = orchestrator.handle_hotkey_event(event);
         }
     });
+    let global_events = events.clone();
+    std::thread::spawn(move || {
+        for event in GlobalHotKeyEvent::receiver() {
+            if global_events
+                .send(from_global_hotkey_state(event.state))
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+    events
 }
 
 fn spawn_recording_elapsed_ticker(
@@ -199,12 +214,22 @@ fn schedule_badge_drag_save(app: AppHandle, point: ScreenPoint) {
     });
 }
 
-fn spawn_initial_whisper_model_load(app: AppHandle, controller: Arc<AppController>) {
-    if controller.get_config().model_path.trim().is_empty() {
-        return;
-    }
+fn spawn_input_preparation(app: AppHandle, controller: Arc<AppController>) {
     std::thread::spawn(move || {
-        let _ = controller.load_model_on_startup();
+        let orchestrator = controller.orchestrator();
+        let audio = orchestrator.prepare_startup_audio();
+        if controller.get_config().model_path.trim().is_empty() {
+            orchestrator.record_error_if_inactive("設定画面で Whisper モデルを指定してください");
+        } else {
+            let _ = controller.load_model_on_startup();
+        }
+        if let Err(err) = audio {
+            orchestrator.record_error_if_inactive(mask_sensitive_text(
+                &err.to_string(),
+                controller.home_dirs(),
+            ));
+        }
+        orchestrator.finish_startup();
         emit_status_events(&app, &controller);
     });
 }
@@ -309,13 +334,16 @@ pub fn run() -> JuResult<()> {
                 )
                 .map_err(|e| e.to_string())?,
             );
+            orchestrator.begin_startup();
             orchestrator.run_training_startup_maintenance();
 
             let exe_path = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("ju"));
 
+            let hotkey_events = spawn_hotkey_event_listener(Arc::clone(&orchestrator));
             let hotkey_reloader: Arc<dyn HotkeyReloader> = Arc::new(TauriHotkeyReloader {
                 app: app.handle().clone(),
                 orchestrator: Arc::clone(&orchestrator),
+                hotkey_events: hotkey_events.clone(),
                 home_dirs: home_dirs.clone(),
             });
             let glossary_reloader = Arc::new(TauriGlossaryReloader {
@@ -347,10 +375,9 @@ pub fn run() -> JuResult<()> {
 
             let initial_hotkey_res = MAIN_HOTKEY_REGISTRAR.with(|slot| -> JuResult<()> {
                 let mut guard = slot.borrow_mut();
-                let orch_for_hook = Arc::clone(&orchestrator);
                 let mut registrar =
                     GlobalHotkeyRegistrar::new()?.with_modifier_callback(Arc::new(move |ev| {
-                        let _ = orch_for_hook.handle_hotkey_event(ev);
+                        let _ = hotkey_events.send(ev);
                     }));
                 registrar.register(&config.hotkey)?;
                 *guard = Some(registrar);
@@ -359,10 +386,9 @@ pub fn run() -> JuResult<()> {
             if let Err(err) = initial_hotkey_res {
                 startup_errors.push(err.to_string());
             }
-            spawn_hotkey_event_listener(Arc::clone(&orchestrator));
 
             if let Some(first_err) = startup_errors.into_iter().next() {
-                orchestrator.record_error(mask_sensitive_text(&first_err, &home_dirs));
+                orchestrator.record_error_if_inactive(mask_sensitive_text(&first_err, &home_dirs));
             }
 
             let recording_notify = Arc::new(tokio::sync::Notify::new());
@@ -390,7 +416,7 @@ pub fn run() -> JuResult<()> {
             app.manage(BadgeSizeState::default());
             sync_badge_size(app.handle(), &orchestrator.state(), &config);
             emit_status_events(app.handle(), &controller);
-            spawn_initial_whisper_model_load(app.handle().clone(), Arc::clone(&controller));
+            spawn_input_preparation(app.handle().clone(), Arc::clone(&controller));
             spawn_initial_translation_model_load(app.handle().clone(), Arc::clone(&controller));
 
             Ok(())

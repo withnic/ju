@@ -34,6 +34,13 @@ pub struct BadgeViewModel {
 /// Maps an [`AppState`] into a sanitized [`BadgeViewModel`].
 pub fn badge_view_model_from_state(state: &AppState, home_dirs: &[String]) -> BadgeViewModel {
     match state {
+        AppState::Preparing => BadgeViewModel {
+            kind: "preparing".to_string(),
+            label: "準備中".to_string(),
+            elapsed_ms: None,
+            elapsed_secs: None,
+            detail: None,
+        },
         AppState::Idle => BadgeViewModel {
             kind: "idle".to_string(),
             label: "待機".to_string(),
