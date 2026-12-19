@@ -129,6 +129,8 @@
 
   const state = {
     config: null,
+    installedModels: {},
+    installingModel: false,
     devices: [],
     outputDevices: [],
     translationModelLoaded: false,
@@ -582,6 +584,7 @@
     document.getElementById("model-path").value = cfg.model_path || "";
     document.getElementById("translation-model-path").value = cfg.translation_model_path || "";
     document.getElementById("llama-server-path").value = cfg.llama_server_path || "";
+    renderInstallButtons();
     const targetLang = cfg.translation_target_lang || DEFAULT_TRANSLATION_TARGET_LANG;
     const outputMode = cfg.default_language_output || "japanese_only";
     document.getElementById("translation-target-lang").value = targetLang;
@@ -1638,6 +1641,7 @@
     try {
       const saved = await invoke("save_config", { config: payload });
       state.config = JSON.parse(JSON.stringify(saved));
+      renderInstallButtons();
       if ((saved.glossary_path || "") !== prevGlossaryPath) {
         await loadGlossarySummary();
       }
@@ -1654,6 +1658,71 @@
         state.autoSavePending = false;
         void runAutoSave();
       }
+    }
+  }
+
+  const MODEL_PATH_FIELDS = {
+    whisper: "model_path",
+    kotoba_whisper: "model_path",
+    plamo: "translation_model_path",
+    llama_server: "llama_server_path",
+  };
+
+  function renderInstallButtons() {
+    document.querySelectorAll("[data-model-preset]").forEach((button) => {
+      const { modelPreset, modelName, installLabel } = button.dataset;
+      const path = state.installedModels[modelPreset];
+      const configured = Boolean(path && path === state.config?.[MODEL_PATH_FIELDS[modelPreset]]);
+      button.disabled = state.installingModel || configured;
+      if (configured) {
+        button.textContent = modelName + "（設定済み）";
+      } else {
+        button.textContent = path ? modelName + " を使用する" : installLabel;
+      }
+    });
+  }
+
+  async function handleInstallModel(preset) {
+    if (state.installingModel) return;
+    const server = preset === "llama_server";
+    const translation = preset === "plamo";
+    const input = document.getElementById(server ? "llama-server-path" : translation ? "translation-model-path" : "model-path");
+    const status = document.getElementById(server || translation ? "translation-install-status" : "recognition-install-status");
+    const previousPath = input.value;
+    state.installingModel = true;
+    renderInstallButtons();
+    status.hidden = false;
+    let path = state.installedModels[preset];
+    try {
+      if (!path) {
+        status.textContent = "インストールを準備しています…";
+        const { Channel } = getTauri().core;
+        const onProgress = new Channel();
+        onProgress.onmessage = (percent) => {
+          status.textContent = "ダウンロード・検証中… " + percent + "%";
+        };
+        path = server
+          ? await invoke("install_llama_server", { onProgress })
+          : await invoke("install_model", { preset, onProgress });
+        onProgress.onmessage = () => {};
+        state.installedModels[preset] = path;
+        if (input.value !== previousPath) {
+          status.textContent = "インストール済み。切り替えるには「使用する」を押してください。";
+          return;
+        }
+      }
+      input.value = path;
+      status.textContent = "インストール済み";
+      if (server) {
+        await saveLlamaServerPath();
+      } else {
+        await (translation ? handleReloadTranslationModel() : handleReloadModel());
+      }
+    } catch (err) {
+      status.textContent = (path ? "設定に失敗しました。 " : "インストールに失敗しました。 ") + String(err);
+    } finally {
+      state.installingModel = false;
+      renderInstallButtons();
     }
   }
 
@@ -1718,19 +1787,21 @@
       });
       if (typeof selected === "string" && selected.length > 0) {
         input.value = selected;
-        const translationModelEl = document.getElementById("translation-model-path");
-        if (translationModelEl && translationModelEl.value.trim().length > 0) {
-          await handleReloadTranslationModel();
-        } else {
-          const payload = collectConfigFromForm();
-          const saved = await invoke("save_config", { config: payload });
-          applyConfigToForm(saved);
-          setFeedback("llama-server を保存しました。続けて翻訳 GGUF モデルを選択してください", false);
-        }
+        await saveLlamaServerPath();
       }
     } catch (err) {
       setFeedback("llama-server 選択失敗: " + String(err), true);
     }
+  }
+
+  async function saveLlamaServerPath() {
+    if (document.getElementById("translation-model-path").value.trim()) {
+      await handleReloadTranslationModel();
+      return;
+    }
+    const saved = await invoke("save_config", { config: collectConfigFromForm() });
+    applyConfigToForm(saved);
+    setFeedback("llama-server のパスを保存しました。続けて翻訳モデルを指定してください", false);
   }
 
   async function handleReloadTranslationModel() {
@@ -2053,6 +2124,11 @@
   }
 
   function wireEvents() {
+    document.querySelectorAll("[data-model-preset]").forEach((button) => {
+      button.dataset.installLabel = button.textContent;
+      button.addEventListener("click", () => void handleInstallModel(button.dataset.modelPreset));
+    });
+
     document.querySelectorAll(".tab").forEach(function (btn) {
       btn.addEventListener("click", function () {
         switchTab(btn.dataset.tab);
@@ -2244,10 +2320,15 @@
     }
 
     try {
-      const [cfgRes, statusRes] = await Promise.allSettled([
+      const [cfgRes, statusRes, installedRes] = await Promise.allSettled([
         invokeWithStartupRetry("get_config"),
         invokeWithStartupRetry("get_status"),
+        invoke("get_installed_models"),
       ]);
+      if (installedRes.status === "fulfilled") {
+        state.installedModels = installedRes.value;
+        renderInstallButtons();
+      }
       // After get_config so backend state is managed; not awaited (the mic/output list can be slow).
       const devicesPromise = loadDevices();
       const outputDevicesPromise = refreshOutputDevices();

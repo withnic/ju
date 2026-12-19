@@ -14,10 +14,12 @@ use ju_core::features::training::model::{StockedUtterance, TrainabilityIssue};
 use ju_core::features::training::service::{check_trainable_duration, validate_utterance_id};
 use ju_core::shared::error::{JuError, JuResult};
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter, State, WebviewWindow};
+use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
 
 use crate::infra::audio_capture::AudioDeviceInfo;
 use crate::infra::audio_playback::PlaybackFinishCallback;
+use crate::infra::llama_server_install;
+use crate::infra::model_download::{self, ModelPreset};
 use crate::infra::orchestrator::{AppCandidates, AppState, Orchestrator};
 use crate::infra::os_adapter::parse_hotkey_binding;
 use crate::infra::training_store::AudioSource;
@@ -976,6 +978,50 @@ pub fn save_config(
     position_badge_window(&app, &saved);
     emit_status_events(&app, &controller);
     Ok(saved)
+}
+
+#[tauri::command]
+pub fn get_installed_models(
+    app: AppHandle,
+) -> Result<std::collections::HashMap<&'static str, PathBuf>, String> {
+    let directory = app.path().app_data_dir().map_err(|err| err.to_string())?;
+    Ok(model_download::installed_paths(&directory.join("models"))
+        .chain(
+            llama_server_install::installed_path(&directory.join("llama-server"))
+                .map(|path| ("llama_server", path)),
+        )
+        .collect())
+}
+
+#[tauri::command]
+pub async fn install_llama_server(
+    app: AppHandle,
+    on_progress: tauri::ipc::Channel<u64>,
+) -> Result<PathBuf, String> {
+    let directory = app.path().app_data_dir().map_err(|err| err.to_string())?;
+    tauri::async_runtime::spawn_blocking(move || {
+        llama_server_install::install(&directory.join("llama-server"), |percent| {
+            let _ = on_progress.send(percent);
+        })
+    })
+    .await
+    .map_err(|err| format!("llama-server のインストール処理に失敗しました: {err}"))?
+}
+
+#[tauri::command]
+pub async fn install_model(
+    app: AppHandle,
+    preset: ModelPreset,
+    on_progress: tauri::ipc::Channel<u64>,
+) -> Result<PathBuf, String> {
+    let directory = app.path().app_data_dir().map_err(|err| err.to_string())?;
+    tauri::async_runtime::spawn_blocking(move || {
+        model_download::install(&directory.join("models"), preset, |percent| {
+            let _ = on_progress.send(percent);
+        })
+    })
+    .await
+    .map_err(|err| format!("モデルのインストール処理に失敗しました: {err}"))?
 }
 
 #[tauri::command]

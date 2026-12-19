@@ -6,6 +6,8 @@ pub mod audio_playback;
 pub mod glossary_editor;
 pub mod glossary_watcher;
 pub mod http_client;
+pub mod llama_server_install;
+pub mod model_download;
 pub mod orchestrator;
 pub mod os_adapter;
 pub mod storage;

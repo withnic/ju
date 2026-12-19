@@ -59,7 +59,9 @@ UI・アイコンをすべて内蔵した **インストール不要の単体 `.
 
 ### 4. モデルの入手
 
-ju にはモデルを同梱していません。次の公式の配布元からダウンロードしてください。
+設定画面の「モデル・翻訳」から Whisper large-v3-turbo、[Kotoba-Whisper v2.0](https://huggingface.co/kotoba-tech/kotoba-whisper-v2.0-ggml)、PLaMo 3 Translate をインストールできます。インストールが終わると、そのファイルを設定して読み込みます。翻訳用の `llama-server` も同じ画面からインストールできます（Windows x64/ARM64 と Apple Silicon Mac）。翻訳モデルが設定済みなら、インストール後に翻訳モデルを読み込みます。
+
+手元のモデルは同じ画面でファイルパスを入力するか、「参照…」で指定できます。自分でダウンロードする場合は、次の配布元を参照してください。
 
 - **Whisper（文字起こし・必須）**: [ggerganov/whisper.cpp](https://huggingface.co/ggerganov/whisper.cpp)（MIT ライセンス）から whisper.cpp 用の標準の Whisper モデル（`ggml-*.bin`）をダウンロードします。迷ったら次のどれかを選んでください。
 
@@ -72,7 +74,7 @@ ju にはモデルを同梱していません。次の公式の配布元から�
   名前が `.en` で終わるモデル（`ggml-small.en.bin` など）は英語専用なので、日本語には使えません。自分で作った whisper.cpp 形式のモデルも読み込めます。
 - **PLaMo 翻訳（英語への翻訳・任意）**: 翻訳を使う場合だけ、次の 2 つが必要です。
   1. [pfnet/plamo-3-translate-0.8b-GGUF](https://huggingface.co/pfnet/plamo-3-translate-0.8b-GGUF) の `.gguf`（`plamo-3-translate-0.8b-Q4_K_M.gguf` がおすすめ）。PLaMo Community License のモデルで、個人・非商用での利用は無料です。商用で使う場合は登録などの条件があるので、リンク先のライセンスを確かめてください。
-  2. [llama.cpp のリリース](https://github.com/ggml-org/llama.cpp/releases) にある `llama-server`。PLaMo 3 に対応した新しい版を使ってください。ju と同じフォルダに置くか PATH を通しておくと、ju が自動で見つけます。設定画面でパスを指定することもできます。
+  2. 手動で用意する場合は [llama.cpp のリリース](https://github.com/ggml-org/llama.cpp/releases) にある `llama-server`。PLaMo 3 に対応した新しい版を使ってください。ju と同じフォルダに置くか PATH を通しておくと、ju が自動で見つけます。設定画面でパスを指定することもできます。
 
   設定画面で翻訳モデルを選ぶと、ju が裏で `llama-server`（`127.0.0.1` だけで待ち受け）を起動して翻訳します。
 

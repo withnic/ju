@@ -124,10 +124,15 @@
 
       <section id="tab-models-translation" class="tab-panel">
         <div class="card">
-          <h2>音声認識モデル (Whisper GGML .bin・入力: 日本語)</h2>
+          <h2>音声認識モデル（入力: 日本語）</h2>
           <div class="form-grid">
+            <div class="row">
+              <button type="button" class="btn" data-model-preset="whisper" data-model-name="Whisper">Whisper をインストール（547 MiB）</button>
+              <button type="button" class="btn" data-model-preset="kotoba_whisper" data-model-name="Kotoba-Whisper">Kotoba-Whisper をインストール（1.42 GiB）</button>
+            </div>
+            <p id="recognition-install-status" class="hint" role="status" hidden></p>
             <label class="field">
-              <span>Whisper モデルファイルパス</span>
+              <span>音声認識モデルのファイルパス</span>
               <div class="row">
                 <input id="model-path" type="text" placeholder="C:\models\ggml-model.bin" />
                 <button id="browse-model-btn" type="button" class="btn">参照…</button>
@@ -173,32 +178,39 @@
                   <input id="bilingual-output-checkbox" type="checkbox" />
                   <span>元の日本語も一緒に出力する（同時出力）</span>
                 </label>
-
-                <div class="subcard">
-                  <div class="subcard__header">
-                    <strong>翻訳モデル (PLaMo 3 Translate GGUF)</strong>
-                  </div>
-                  <div class="form-grid">
-                    <label class="field">
-                      <span>llama-server 実行ファイルパス（任意・空欄で自動検出）</span>
-                      <div class="row">
-                        <input id="llama-server-path" type="text" placeholder="空欄: ju と同じフォルダ → PATH の順に llama-server を探します" />
-                        <button id="browse-llama-server-btn" type="button" class="btn">参照…</button>
-                      </div>
-                    </label>
-                    <label class="field">
-                      <span>翻訳 GGUF モデルファイルパス</span>
-                      <div class="row">
-                        <input id="translation-model-path" type="text" placeholder="C:\models\plamo-3-translate-0.8b.gguf" />
-                        <button id="browse-translation-model-btn" type="button" class="btn">参照…</button>
-                        <button id="reload-translation-model-btn" type="button" class="btn btn--secondary">翻訳モデル再読込</button>
-                        <button id="unload-translation-model-btn" type="button" class="btn btn--danger">停止（アンロード）</button>
-                      </div>
-                    </label>
-                    <p id="translation-model-status-text" class="hint">翻訳モデル状態: 未読込</p>
-                    <p class="notice">日本語以外の言語へ翻訳するときだけ使用します。読み込むと裏側で PC 内部専用（<code>127.0.0.1</code>・空きポート自動選択）の <code>llama-server</code> が自動起動し、『停止』ボタンまたは <code>ju</code> 終了時に自動停止します（停止すると出力言語は「日本語」に戻ります）。</p>
-                  </div>
+              </div>
+            </div>
+            <div class="subcard">
+              <div class="subcard__header">
+                <strong>翻訳モデル (PLaMo 3 Translate GGUF)</strong>
+              </div>
+              <div class="form-grid">
+                <div class="row">
+                  <button type="button" class="btn" data-model-preset="plamo" data-model-name="PLaMo 3 Translate">PLaMo 3 Translate をインストール（547 MiB）</button>
                 </div>
+                <div class="row">
+                  <button type="button" class="btn" data-model-preset="llama_server" data-model-name="llama-server">llama-server をインストール</button>
+                </div>
+                <p id="translation-install-status" class="hint" role="status" hidden></p>
+                <p class="hint">翻訳には PLaMo 3 Translate と llama-server が必要です。モデルの利用条件は <a href="https://huggingface.co/pfnet/plamo-3-translate-0.8b-GGUF" target="_blank" rel="noopener noreferrer">配布元</a>を参照してください。</p>
+                <label class="field">
+                  <span>llama-server 実行ファイルパス（任意・空欄で自動検出）</span>
+                  <div class="row">
+                    <input id="llama-server-path" type="text" placeholder="空欄: ju と同じフォルダ → PATH の順に llama-server を探します" />
+                    <button id="browse-llama-server-btn" type="button" class="btn">参照…</button>
+                  </div>
+                </label>
+                <label class="field">
+                  <span>翻訳 GGUF モデルファイルパス</span>
+                  <div class="row">
+                    <input id="translation-model-path" type="text" placeholder="C:\models\plamo-3-translate-0.8b.gguf" />
+                    <button id="browse-translation-model-btn" type="button" class="btn">参照…</button>
+                    <button id="reload-translation-model-btn" type="button" class="btn btn--secondary">翻訳モデル再読込</button>
+                    <button id="unload-translation-model-btn" type="button" class="btn btn--danger">停止（アンロード）</button>
+                  </div>
+                </label>
+                <p id="translation-model-status-text" class="hint">翻訳モデル状態: 未読込</p>
+                <p class="notice">日本語以外の言語へ翻訳するときだけ使用します。読み込むと裏側で PC 内部専用（<code>127.0.0.1</code>・空きポート自動選択）の <code>llama-server</code> が自動起動し、『停止』ボタンまたは <code>ju</code> 終了時に自動停止します（停止すると出力言語は「日本語」に戻ります）。</p>
               </div>
             </div>
           </div>

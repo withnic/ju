@@ -40,13 +40,14 @@ use crate::presentation::commands::{
 };
 use crate::presentation::commands::{
     clear_training_log, delete_training_stock, emit_status_events, export_training_data,
-    get_config, get_diagnostics, get_glossary_summary, get_history, get_status, get_training_audio,
-    get_training_log, get_training_summary, list_input_devices, list_output_devices,
-    list_training_stock, pick_export_dir, pick_glossary_file, pick_llama_server_file,
-    pick_model_file, pick_translation_model_file, play_training_audio, reload_model,
-    reload_translation_model, save_config, set_default_language_output, show_window_on_launch,
-    stock_utterance, stop_training_audio, unload_translation_model, update_training_stock,
-    AppController, GlossaryReloader, HotkeyReloader,
+    get_config, get_diagnostics, get_glossary_summary, get_history, get_installed_models,
+    get_status, get_training_audio, get_training_log, get_training_summary, install_llama_server,
+    install_model, list_input_devices, list_output_devices, list_training_stock, pick_export_dir,
+    pick_glossary_file, pick_llama_server_file, pick_model_file, pick_translation_model_file,
+    play_training_audio, reload_model, reload_translation_model, save_config,
+    set_default_language_output, show_window_on_launch, stock_utterance, stop_training_audio,
+    unload_translation_model, update_training_stock, AppController, GlossaryReloader,
+    HotkeyReloader,
 };
 use crate::presentation::{collect_env_home_dirs, mask_sensitive_text};
 
@@ -442,6 +443,9 @@ pub fn run() -> JuResult<()> {
             get_config,
             save_config,
             reload_model,
+            get_installed_models,
+            install_model,
+            install_llama_server,
             pick_model_file,
             pick_glossary_file,
             list_input_devices,
