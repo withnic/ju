@@ -154,6 +154,15 @@ impl Orchestrator {
         runtime_handle: Option<tokio::runtime::Handle>,
     ) -> JuResult<Self> {
         validate_config(&initial_config)?;
+        if initial_config.pre_recording_enabled {
+            audio_capture
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .configure_pre_recording(
+                    initial_config.input_device_name.as_deref(),
+                    initial_config.pre_recording_seconds,
+                );
+        }
         let trigger_mode = initial_config.trigger_mode.clone();
         let training = TrainingStore::new(storage.base_dir());
         let glossary_editor =
@@ -253,9 +262,18 @@ impl Orchestrator {
         self.storage.save_config(&new_config)?;
         let log_turned_off = self.config().training.keep_log && !new_config.training.keep_log;
         let trigger_mode = new_config.trigger_mode.clone();
-        match self.config.write() {
-            Ok(mut guard) => *guard = new_config,
-            Err(poisoned) => *poisoned.into_inner() = new_config,
+        {
+            let mut capture = self
+                .audio_capture
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            let seconds = if new_config.pre_recording_enabled {
+                new_config.pre_recording_seconds
+            } else {
+                0
+            };
+            capture.configure_pre_recording(new_config.input_device_name.as_deref(), seconds);
+            *self.config.write().unwrap_or_else(|err| err.into_inner()) = new_config;
         }
         if let Ok(mut adapter) = self.hotkey_adapter.lock() {
             adapter.set_mode(trigger_mode);
@@ -585,12 +603,12 @@ impl Orchestrator {
             }
         };
 
-        let device_name = self.config().input_device_name;
         let start_res = {
             let mut capture = self
                 .audio_capture
                 .lock()
                 .map_err(|_| JuError::AudioError("audio capture lock poisoned".to_string()))?;
+            let device_name = self.config().input_device_name;
             capture.start_recording(device_name.as_deref())
         };
         if let Err(err) = start_res {

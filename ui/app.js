@@ -571,6 +571,8 @@
   function applyConfigToForm(cfg) {
     state.config = JSON.parse(JSON.stringify(cfg));
     renderDevices(state.devices, cfg.input_device_name || "");
+    document.getElementById("pre-recording-enabled").checked = cfg.pre_recording_enabled;
+    document.getElementById("pre-recording-seconds").value = String(cfg.pre_recording_seconds);
     renderOutputDevices(state.outputDevices, cfg.output_device_name || "");
 
     document.getElementById("startup-enabled").checked = Boolean(cfg.startup_enabled);
@@ -641,6 +643,10 @@
     }
 
     base.input_device_name = selectedDevice ? selectedDevice : null;
+    base.pre_recording_enabled = document.getElementById("pre-recording-enabled").checked;
+    base.pre_recording_seconds = parseNumberOrDefault(
+      document.getElementById("pre-recording-seconds").value, 3
+    );
     base.output_device_name = selectedOutputDevice ? selectedOutputDevice : null;
     base.startup_enabled = document.getElementById("startup-enabled").checked;
     const badgePositionValue = document.getElementById("badge-position-select").value;
@@ -2059,6 +2065,8 @@
     });
     [
       "input-device-select",
+      "pre-recording-enabled",
+      "pre-recording-seconds",
       "training-output-device-select",
       "badge-position-select",
       "startup-enabled",

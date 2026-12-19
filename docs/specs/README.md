@@ -15,3 +15,4 @@
 | 004 | `004_training_data_stock.md` | 直近 24 時間の発話ログ、学習データのストックと書き出し（seimon 向け） |
 | 005 | `005_glossary_and_app_modes_editing.md` | 設定画面からの辞書の語の追加とモードのアプリ割り当て |
 | 006 | `006_training_audio_playback.md` | 学習データタブのログ・ストックの音声の再生 |
+| 007 | `007_pre_recording.md` | ホットキー押下前の音声を取り込む先行録音 |

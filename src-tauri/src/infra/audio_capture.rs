@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
 
@@ -32,6 +33,9 @@ pub trait AudioCapture: Send + Sync {
 
     /// Starts capturing audio from `device_name` (or the default input device when `None`).
     fn start_recording(&mut self, device_name: Option<&str>) -> JuResult<()>;
+
+    /// Updates idle buffering for the selected device, with zero disabling it.
+    fn configure_pre_recording(&mut self, _device_name: Option<&str>, _seconds: u32) {}
 
     /// Stops capturing audio and returns normalized 16kHz mono `f32` PCM samples.
     fn stop_recording(&mut self) -> JuResult<RecordedAudio>;
@@ -107,41 +111,63 @@ pub fn resample_to_16khz(mono: &[f32], source_sample_rate_hz: u32) -> JuResult<V
     Ok(output)
 }
 
-struct CapturedRawBuffer {
-    samples: Vec<f32>,
-    sample_rate_hz: u32,
-    channels: usize,
+struct CaptureBuffer {
+    samples: VecDeque<f32>,
+    idle_limit: Option<usize>,
     stream_error: Option<String>,
 }
 
-struct ActiveCaptureSession {
+impl CaptureBuffer {
+    fn append(&mut self, samples: impl ExactSizeIterator<Item = f32>) {
+        if let Some(limit) = self.idle_limit {
+            if self.stream_error.is_some() {
+                return;
+            }
+            let overflow = (self.samples.len() + samples.len()).saturating_sub(limit);
+            let discard = overflow.min(self.samples.len());
+            self.samples.drain(..discard);
+            self.samples.extend(samples.skip(overflow - discard));
+        } else {
+            self.samples.extend(samples);
+        }
+    }
+}
+
+struct CaptureSession {
     stop_tx: mpsc::Sender<()>,
-    worker: JoinHandle<CapturedRawBuffer>,
+    worker: Option<JoinHandle<()>>,
+    pre_recording: Option<(Option<String>, u32)>,
+    buffer: Arc<Mutex<CaptureBuffer>>,
+    sample_rate_hz: u32,
+    channels: usize,
+}
+
+impl Drop for CaptureSession {
+    fn drop(&mut self) {
+        let _ = self.stop_tx.send(());
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
 }
 
 /// Live audio capture adapter backed by `cpal` and `rubato`.
+#[derive(Default)]
 pub struct CpalAudioCapture {
-    active: Option<ActiveCaptureSession>,
+    session: Option<CaptureSession>,
+    recording: bool,
+    pre_recording: Option<(Option<String>, u32)>,
 }
 
 impl CpalAudioCapture {
     /// Creates a new idle [`CpalAudioCapture`].
     pub fn new() -> Self {
-        Self { active: None }
+        Self::default()
     }
-}
 
-impl Default for CpalAudioCapture {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl Drop for CpalAudioCapture {
-    fn drop(&mut self) {
-        if let Some(session) = self.active.take() {
-            let _ = session.stop_tx.send(());
-            let _ = session.worker.join();
+    fn prepare_idle(&mut self) {
+        if let Some((device, seconds)) = &self.pre_recording {
+            self.session = open_capture(device.clone(), Some(*seconds)).ok();
         }
     }
 }
@@ -177,31 +203,24 @@ fn build_cpal_input_stream(
     device: &cpal::Device,
     stream_config: &StreamConfig,
     sample_format: SampleFormat,
-    buffer: Arc<Mutex<Vec<f32>>>,
-    error_slot: Arc<Mutex<Option<String>>>,
+    buffer: Arc<Mutex<CaptureBuffer>>,
 ) -> Result<cpal::Stream, cpal::BuildStreamError> {
+    let errors = Arc::clone(&buffer);
     let err_fn = move |err: cpal::StreamError| {
-        if let Ok(mut guard) = error_slot.lock() {
-            guard.get_or_insert_with(|| err.to_string());
+        if let Ok(mut data) = errors.lock() {
+            data.stream_error.get_or_insert_with(|| err.to_string());
+            if data.idle_limit.is_some() {
+                data.samples.clear();
+            }
         }
     };
 
     match sample_format {
-        SampleFormat::F32 => device.build_input_stream(
-            stream_config,
-            move |data: &[f32], _| {
-                if let Ok(mut guard) = buffer.lock() {
-                    guard.extend_from_slice(data);
-                }
-            },
-            err_fn,
-            None,
-        ),
         SampleFormat::I16 => device.build_input_stream(
             stream_config,
             move |data: &[i16], _| {
                 if let Ok(mut guard) = buffer.lock() {
-                    guard.extend(data.iter().map(|&s| f32::from(s) / 32768.0_f32));
+                    guard.append(data.iter().map(|&s| f32::from(s) / 32768.0_f32));
                 }
             },
             err_fn,
@@ -211,7 +230,7 @@ fn build_cpal_input_stream(
             stream_config,
             move |data: &[u16], _| {
                 if let Ok(mut guard) = buffer.lock() {
-                    guard.extend(
+                    guard.append(
                         data.iter()
                             .map(|&s| (f32::from(s) - 32768.0_f32) / 32768.0_f32),
                     );
@@ -224,12 +243,87 @@ fn build_cpal_input_stream(
             stream_config,
             move |data: &[f32], _| {
                 if let Ok(mut guard) = buffer.lock() {
-                    guard.extend_from_slice(data);
+                    guard.append(data.iter().copied());
                 }
             },
             err_fn,
             None,
         ),
+    }
+}
+
+fn open_capture(
+    device_name: Option<String>,
+    idle_seconds: Option<u32>,
+) -> JuResult<CaptureSession> {
+    let pre_recording = idle_seconds.map(|seconds| (device_name.clone(), seconds));
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let (stop_tx, stop_rx) = mpsc::channel();
+
+    // Keep cpal::Stream on its worker so the adapter stays Send + Sync.
+    let worker = std::thread::spawn(move || {
+        let setup = || {
+            let host = cpal::default_host();
+            let (device, _) = find_input_device(&host, device_name.as_deref())?;
+            let supported_config = device.default_input_config().map_err(|err| {
+                JuError::AudioError(format!("failed to query default input config: {err}"))
+            })?;
+            let sample_format = supported_config.sample_format();
+            let stream_config: StreamConfig = supported_config.into();
+            let sample_rate_hz = stream_config.sample_rate.0;
+            let channels = usize::from(stream_config.channels);
+            let idle_limit =
+                idle_seconds.map(|seconds| seconds as usize * sample_rate_hz as usize * channels);
+            let buffer = Arc::new(Mutex::new(CaptureBuffer {
+                samples: VecDeque::with_capacity(idle_limit.unwrap_or_default()),
+                idle_limit,
+                stream_error: None,
+            }));
+
+            let stream = build_cpal_input_stream(
+                &device,
+                &stream_config,
+                sample_format,
+                Arc::clone(&buffer),
+            )
+            .map_err(|err| JuError::AudioError(format!("failed to build input stream: {err}")))?;
+            stream.play().map_err(|err| {
+                JuError::AudioError(format!("failed to start audio input stream: {err}"))
+            })?;
+            Ok((stream, buffer, sample_rate_hz, channels))
+        };
+
+        match setup() {
+            Ok((_stream, buffer, rate, channels)) => {
+                if ready_tx.send(Ok((buffer, rate, channels))).is_ok() {
+                    let _ = stop_rx.recv();
+                }
+            }
+            Err(err) => {
+                let _ = ready_tx.send(Err(err));
+            }
+        }
+    });
+
+    match ready_rx.recv() {
+        Ok(Ok((buffer, sample_rate_hz, channels))) => Ok(CaptureSession {
+            stop_tx,
+            worker: Some(worker),
+            pre_recording,
+            buffer,
+            sample_rate_hz,
+            channels,
+        }),
+        Ok(Err(err)) => {
+            let _ = worker.join();
+            Err(err)
+        }
+        Err(err) => {
+            let _ = worker.join();
+            Err(JuError::AudioError(format!(
+                "audio capture worker terminated unexpectedly: {err}"
+            )))
+        }
     }
 }
 
@@ -267,146 +361,85 @@ impl AudioCapture for CpalAudioCapture {
         })?
     }
 
+    fn configure_pre_recording(&mut self, device_name: Option<&str>, seconds: u32) {
+        let requested = (seconds > 0).then(|| (device_name.map(str::to_owned), seconds));
+        if requested != self.pre_recording {
+            self.pre_recording = requested;
+            if !self.recording {
+                self.session = None;
+                self.prepare_idle();
+            }
+        }
+    }
+
     fn start_recording(&mut self, device_name: Option<&str>) -> JuResult<()> {
-        if self.active.is_some() {
+        if self.recording {
             return Err(JuError::AudioError(
                 "recording is already in progress".to_string(),
             ));
         }
 
-        let requested_device = device_name.map(str::to_string);
-        let (ready_tx, ready_rx) = mpsc::channel::<JuResult<()>>();
-        let (stop_tx, stop_rx) = mpsc::channel::<()>();
-
-        // Keep cpal::Stream strictly inside the capture thread so CpalAudioCapture stays Send + Sync.
-        let worker = std::thread::spawn(move || {
-            let host = cpal::default_host();
-            let (device, _resolved_name) =
-                match find_input_device(&host, requested_device.as_deref()) {
-                    Ok(found) => found,
-                    Err(err) => {
-                        let _ = ready_tx.send(Err(err.clone()));
-                        return CapturedRawBuffer {
-                            samples: Vec::new(),
-                            sample_rate_hz: TARGET_SAMPLE_RATE_HZ,
-                            channels: 1,
-                            stream_error: Some(err.to_string()),
-                        };
-                    }
-                };
-
-            let supported_config = match device.default_input_config() {
-                Ok(cfg) => cfg,
-                Err(err) => {
-                    let msg = format!("failed to query default input config: {err}");
-                    let _ = ready_tx.send(Err(JuError::AudioError(msg.clone())));
-                    return CapturedRawBuffer {
-                        samples: Vec::new(),
-                        sample_rate_hz: TARGET_SAMPLE_RATE_HZ,
-                        channels: 1,
-                        stream_error: Some(msg),
-                    };
-                }
-            };
-
-            let sample_format = supported_config.sample_format();
-            let stream_config: StreamConfig = supported_config.into();
-            let sample_rate_hz = stream_config.sample_rate.0;
-            let channels = usize::from(stream_config.channels);
-
-            let samples_buf = Arc::new(Mutex::new(Vec::<f32>::new()));
-            let error_slot = Arc::new(Mutex::new(None::<String>));
-
-            let stream = match build_cpal_input_stream(
-                &device,
-                &stream_config,
-                sample_format,
-                Arc::clone(&samples_buf),
-                Arc::clone(&error_slot),
-            ) {
-                Ok(stream) => stream,
-                Err(err) => {
-                    let msg = format!("failed to build input stream: {err}");
-                    let _ = ready_tx.send(Err(JuError::AudioError(msg.clone())));
-                    return CapturedRawBuffer {
-                        samples: Vec::new(),
-                        sample_rate_hz,
-                        channels,
-                        stream_error: Some(msg),
-                    };
-                }
-            };
-
-            if let Err(err) = stream.play() {
-                let msg = format!("failed to start audio input stream: {err}");
-                let _ = ready_tx.send(Err(JuError::AudioError(msg.clone())));
-                return CapturedRawBuffer {
-                    samples: Vec::new(),
-                    sample_rate_hz,
-                    channels,
-                    stream_error: Some(msg),
-                };
-            }
-
-            let _ = ready_tx.send(Ok(()));
-            let _ = stop_rx.recv();
-            drop(stream);
-
-            let captured = match samples_buf.lock() {
-                Ok(mut guard) => std::mem::take(&mut *guard),
-                Err(poisoned) => std::mem::take(&mut *poisoned.into_inner()),
-            };
-            let stream_error = match error_slot.lock() {
-                Ok(mut guard) => guard.take(),
-                Err(poisoned) => poisoned.into_inner().take(),
-            };
-
-            CapturedRawBuffer {
-                samples: captured,
-                sample_rate_hz,
-                channels,
-                stream_error,
-            }
-        });
-
-        match ready_rx.recv() {
-            Ok(Ok(())) => {
-                self.active = Some(ActiveCaptureSession { stop_tx, worker });
-                Ok(())
-            }
-            Ok(Err(err)) => {
-                let _ = worker.join();
-                Err(err)
-            }
-            Err(err) => {
-                let _ = worker.join();
-                Err(JuError::AudioError(format!(
-                    "audio capture worker terminated unexpectedly: {err}"
-                )))
+        if let Some(session) = &self.session {
+            let mut buffer = session.buffer.lock().unwrap_or_else(|err| err.into_inner());
+            if buffer.stream_error.is_none() {
+                buffer.idle_limit = None;
+                self.recording = true;
+                return Ok(());
             }
         }
+
+        self.session = None;
+        let mut session = open_capture(device_name.map(str::to_owned), None)?;
+        session.pre_recording = self.pre_recording.clone();
+        self.session = Some(session);
+        self.recording = true;
+        Ok(())
     }
 
     fn stop_recording(&mut self) -> JuResult<RecordedAudio> {
+        if !self.recording {
+            return Err(JuError::AudioError(
+                "no active recording session".to_string(),
+            ));
+        }
+        self.recording = false;
         let session = self
-            .active
+            .session
             .take()
-            .ok_or_else(|| JuError::AudioError("no active recording session".to_string()))?;
+            .expect("recording has a capture session");
+        let same_settings = session.pre_recording == self.pre_recording;
+        let (samples, stream_error) = {
+            let mut buffer = session.buffer.lock().unwrap_or_else(|err| err.into_inner());
+            let samples = std::mem::take(&mut buffer.samples);
+            let limit =
+                self.pre_recording
+                    .as_ref()
+                    .filter(|_| same_settings)
+                    .map(|(_, seconds)| {
+                        *seconds as usize * session.sample_rate_hz as usize * session.channels
+                    });
+            buffer.idle_limit = Some(limit.unwrap_or_default());
+            buffer.samples = VecDeque::with_capacity(limit.unwrap_or_default());
+            (samples, buffer.stream_error.clone())
+        };
+        let sample_rate_hz = session.sample_rate_hz;
+        let channels = session.channels;
+        if same_settings && self.pre_recording.is_some() && stream_error.is_none() {
+            self.session = Some(session);
+        } else {
+            drop(session);
+            self.prepare_idle();
+        }
 
-        let _ = session.stop_tx.send(());
-        let captured = session
-            .worker
-            .join()
-            .map_err(|_| JuError::AudioError("audio capture worker thread panicked".to_string()))?;
-
-        if let Some(err) = captured.stream_error {
-            if captured.samples.is_empty() {
+        if let Some(err) = stream_error {
+            if samples.is_empty() {
                 return Err(JuError::AudioError(format!("audio stream error: {err}")));
             }
         }
 
-        let mono = downmix_to_mono(&captured.samples, captured.channels);
-        let resampled = resample_to_16khz(&mono, captured.sample_rate_hz)?;
+        let samples: Vec<f32> = samples.into();
+        let mono = downmix_to_mono(&samples, channels);
+        let resampled = resample_to_16khz(&mono, sample_rate_hz)?;
 
         Ok(RecordedAudio {
             samples: resampled,
@@ -415,7 +448,7 @@ impl AudioCapture for CpalAudioCapture {
     }
 
     fn is_recording(&self) -> bool {
-        self.active.is_some()
+        self.recording
     }
 }
 
@@ -503,6 +536,25 @@ impl AudioCapture for MockAudioCapture {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pre_recording_keeps_only_the_newest_samples_and_preserves_capture_order() {
+        let mut buffer = CaptureBuffer {
+            samples: VecDeque::new(),
+            idle_limit: Some(4),
+            stream_error: None,
+        };
+        buffer.append([1.0, 2.0, 3.0].into_iter());
+        buffer.append([4.0, 5.0, 6.0].into_iter());
+        assert_eq!(buffer.samples, [3.0, 4.0, 5.0, 6.0]);
+
+        buffer.append([7.0, 8.0, 9.0, 10.0, 11.0, 12.0].into_iter());
+        assert_eq!(buffer.samples, [9.0, 10.0, 11.0, 12.0]);
+
+        buffer.idle_limit = None;
+        buffer.append([13.0, 14.0].into_iter());
+        assert_eq!(buffer.samples, [9.0, 10.0, 11.0, 12.0, 13.0, 14.0]);
+    }
 
     #[test]
     fn list_input_devices_runs_on_worker_thread_without_panicking() {

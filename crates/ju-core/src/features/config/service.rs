@@ -5,6 +5,7 @@ use url::{Host, Url};
 use crate::features::config::model::{AppConfig, ModeBehavior, ScreenPoint, TranscriptionRecord};
 use crate::shared::error::{JuError, JuResult};
 
+pub const MAX_PRE_RECORDING_SECONDS: u32 = 10;
 pub const MIN_DURATION_MS_LOWER: u64 = 50;
 pub const MIN_DURATION_MS_UPPER: u64 = 10_000;
 pub const SILENCE_RMS_MIN: f32 = 0.0;
@@ -120,6 +121,12 @@ pub fn validate_translation_target_lang(lang: &str, field_name: &str) -> JuResul
 
 /// Validates all fields of [`AppConfig`] according to domain bounds and security rules.
 pub fn validate_config(config: &AppConfig) -> JuResult<()> {
+    if !(1..=MAX_PRE_RECORDING_SECONDS).contains(&config.pre_recording_seconds) {
+        return Err(JuError::ValidationError(format!(
+            "先行録音の長さは1〜{MAX_PRE_RECORDING_SECONDS}秒で指定してください"
+        )));
+    }
+
     if !(MIN_DURATION_MS_LOWER..=MIN_DURATION_MS_UPPER).contains(&config.min_duration_ms) {
         return Err(JuError::ValidationError(format!(
             "min_duration_ms must be within {MIN_DURATION_MS_LOWER}..={MIN_DURATION_MS_UPPER}"
@@ -334,6 +341,23 @@ mod tests {
             parse_config_json(invalid),
             Err(JuError::ValidationError(_))
         ));
+    }
+
+    #[test]
+    fn pre_recording_is_opt_in_and_duration_is_bounded() {
+        let mut config = parse_config_json("{}").unwrap();
+        assert!(!config.pre_recording_enabled);
+        assert_eq!(config.pre_recording_seconds, 3);
+
+        config.pre_recording_enabled = true;
+        for seconds in [1, MAX_PRE_RECORDING_SECONDS] {
+            config.pre_recording_seconds = seconds;
+            assert!(validate_config(&config).is_ok());
+        }
+        for seconds in [0, MAX_PRE_RECORDING_SECONDS + 1] {
+            config.pre_recording_seconds = seconds;
+            assert!(validate_config(&config).is_err());
+        }
     }
 
     #[test]

@@ -54,6 +54,21 @@
         </div>
 
         <div class="card">
+          <h2>先行録音</h2>
+          <div class="form-grid">
+            <label class="field checkbox-field">
+              <input id="pre-recording-enabled" type="checkbox" aria-describedby="pre-recording-hint" />
+              <span>ホットキーを押す前の音声を含める</span>
+            </label>
+            <p id="pre-recording-hint" class="hint">有効にすると、ju が起動している間は待機中もマイクを使用します。直近の音声だけをメモリに保持し、ホットキーを押すと録音に含めます。</p>
+            <label class="field">
+              <span>保持時間（秒）</span>
+              <input id="pre-recording-seconds" type="number" min="1" max="10" step="1" value="3" />
+            </label>
+          </div>
+        </div>
+
+        <div class="card">
           <h2>ホットキー・録音ガード</h2>
           <div class="form-grid two-col">
             <label class="field">
