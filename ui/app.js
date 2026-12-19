@@ -130,6 +130,7 @@
   const state = {
     config: null,
     installedModels: {},
+    availableModelPresets: new Set(["plamo", "llama_server"]),
     installingModel: false,
     devices: [],
     outputDevices: [],
@@ -1678,6 +1679,7 @@
   const MODEL_PATH_FIELDS = {
     whisper: "model_path",
     kotoba_whisper: "model_path",
+    kanaria: "model_path",
     plamo: "translation_model_path",
     llama_server: "llama_server_path",
   };
@@ -1685,6 +1687,7 @@
   function renderInstallButtons() {
     document.querySelectorAll("[data-model-preset]").forEach((button) => {
       const { modelPreset, modelName, installLabel } = button.dataset;
+      button.hidden = !state.availableModelPresets.has(modelPreset);
       const path = state.installedModels[modelPreset];
       const configured = Boolean(path && path === state.config?.[MODEL_PATH_FIELDS[modelPreset]]);
       button.disabled = state.installingModel || configured;
@@ -1694,6 +1697,7 @@
         button.textContent = path ? modelName + " を使用する" : installLabel;
       }
     });
+    document.getElementById("whisper-device-field").hidden = !state.availableModelPresets.has("whisper");
   }
 
   async function handleInstallModel(preset) {
@@ -2340,15 +2344,19 @@
     }
 
     try {
-      const [cfgRes, statusRes, installedRes] = await Promise.allSettled([
+      const [cfgRes, statusRes, installedRes, presetsRes] = await Promise.allSettled([
         invokeWithStartupRetry("get_config"),
         invokeWithStartupRetry("get_status"),
         invoke("get_installed_models"),
+        invoke("get_available_model_presets"),
       ]);
+      if (presetsRes.status === "fulfilled") {
+        state.availableModelPresets = new Set(presetsRes.value);
+      }
       if (installedRes.status === "fulfilled") {
         state.installedModels = installedRes.value;
-        renderInstallButtons();
       }
+      renderInstallButtons();
       // After get_config so backend state is managed; not awaited (the mic/output list can be slow).
       const devicesPromise = loadDevices();
       const outputDevicesPromise = refreshOutputDevices();

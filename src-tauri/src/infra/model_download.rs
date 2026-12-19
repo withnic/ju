@@ -12,9 +12,11 @@ use sha2::{Digest, Sha256};
 pub enum ModelPreset {
     Whisper,
     KotobaWhisper,
+    Kanaria,
     Plamo,
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct Artifact {
     pub(super) source: &'static str,
     pub(super) filename: &'static str,
@@ -23,6 +25,14 @@ pub(super) struct Artifact {
 }
 
 impl ModelPreset {
+    pub fn available(self) -> bool {
+        match self {
+            Self::Whisper | Self::KotobaWhisper => cfg!(feature = "real-whisper"),
+            Self::Kanaria => cfg!(feature = "onnx-asr"),
+            Self::Plamo => true,
+        }
+    }
+
     fn artifact(self) -> Artifact {
         match self {
             Self::Whisper => Artifact {
@@ -37,6 +47,7 @@ impl ModelPreset {
                 bytes: 1_519_521_155,
                 sha256: "eff70a8a236e731abba774ba71e1f6d0fce53302137208c32207e694e0bf4546",
             },
+            Self::Kanaria => KANARIA_FILES[0],
             Self::Plamo => Artifact {
                 source: "https://huggingface.co/pfnet/plamo-3-translate-0.8b-GGUF/resolve/437115d67f543bcf630eac1cdc0735f8cdee4b2e",
                 filename: "plamo-3-translate-0.8b-Q4_K_M.gguf",
@@ -47,23 +58,81 @@ impl ModelPreset {
     }
 }
 
+const KANARIA_SOURCE: &str =
+    "https://huggingface.co/Parakeet-Inc/kanaria/resolve/fcacf1edea2ba8d3446a0bf5968a8c6e721dca7d/onnx/v1_0";
+const KANARIA_DIRECTORY: &str = "kanaria-v1.0-int8";
+pub(super) const KANARIA_FILES: [Artifact; 5] = [
+    Artifact {
+        source: KANARIA_SOURCE,
+        filename: "model.json",
+        bytes: 4_044,
+        sha256: "5e3a9e0a4844cd766e5494948716eea51bfeaaf4aeeb7befc33bcc0bbad20fec",
+    },
+    Artifact {
+        source: KANARIA_SOURCE,
+        filename: "encoder.q8.onnx",
+        bytes: 264_416_316,
+        sha256: "462b7554baad4a64ec9272cfe5126904c296c5be7e6ca6ada9aa4709d33af115",
+    },
+    Artifact {
+        source: KANARIA_SOURCE,
+        filename: "decoder.onnx",
+        bytes: 11_796_276,
+        sha256: "c707b1ec5a984187731492ffe7fdcf71d07c3100d00994df95407dd0814b456b",
+    },
+    Artifact {
+        source: KANARIA_SOURCE,
+        filename: "joiner.onnx",
+        bytes: 10_748_942,
+        sha256: "d5adbd7cc44de800307c89b55dfc3f6aa7888b071c553e367618c563d5f9071e",
+    },
+    Artifact {
+        source: KANARIA_SOURCE,
+        filename: "tokens.txt",
+        bytes: 45_861,
+        sha256: "591d1ef10411dda0bda1d01c3d7f17d3e6b9bdf4127b617186fae724fd1ba254",
+    },
+];
+
+const MODEL_PRESETS: [(&str, ModelPreset); 4] = [
+    ("whisper", ModelPreset::Whisper),
+    ("kotoba_whisper", ModelPreset::KotobaWhisper),
+    ("kanaria", ModelPreset::Kanaria),
+    ("plamo", ModelPreset::Plamo),
+];
+
+pub fn available_presets() -> impl Iterator<Item = &'static str> {
+    MODEL_PRESETS
+        .into_iter()
+        .filter(|(_, preset)| preset.available())
+        .map(|(key, _)| key)
+}
+
 pub(super) static INSTALL_LOCK: Mutex<()> = Mutex::new(());
 const BUFFER_SIZE: usize = 64 * 1024;
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 
 pub fn installed_paths(directory: &Path) -> impl Iterator<Item = (&'static str, PathBuf)> + '_ {
-    [
-        ("whisper", ModelPreset::Whisper),
-        ("kotoba_whisper", ModelPreset::KotobaWhisper),
-        ("plamo", ModelPreset::Plamo),
-    ]
-    .into_iter()
-    .filter_map(move |(key, preset)| {
-        let artifact = preset.artifact();
-        let path = directory.join(artifact.filename);
-        let metadata = fs::symlink_metadata(&path).ok()?;
-        (metadata.is_file() && metadata.len() == artifact.bytes).then_some((key, path))
-    })
+    MODEL_PRESETS
+        .into_iter()
+        .filter(|(_, preset)| preset.available())
+        .filter_map(move |(key, preset)| {
+            if matches!(preset, ModelPreset::Kanaria) {
+                let directory = directory.join(KANARIA_DIRECTORY);
+                return KANARIA_FILES
+                    .iter()
+                    .all(|file| {
+                        fs::symlink_metadata(directory.join(file.filename)).is_ok_and(|metadata| {
+                            metadata.is_file() && metadata.len() == file.bytes
+                        })
+                    })
+                    .then(|| (key, directory.join("model.json")));
+            }
+            let artifact = preset.artifact();
+            let path = directory.join(artifact.filename);
+            let metadata = fs::symlink_metadata(&path).ok()?;
+            (metadata.is_file() && metadata.len() == artifact.bytes).then_some((key, path))
+        })
 }
 
 pub fn install(
@@ -71,11 +140,17 @@ pub fn install(
     preset: ModelPreset,
     progress: impl FnMut(u64),
 ) -> Result<PathBuf, String> {
+    if !preset.available() {
+        return Err("このビルドでは選択したモデルを使用できません".into());
+    }
     let _guard = INSTALL_LOCK
         .try_lock()
         .map_err(|_| "別のインストールを実行中です".to_string())?;
-    let artifact = preset.artifact();
     fs::create_dir_all(directory).map_err(|err| format!("モデル保存先を作成できません: {err}"))?;
+    if matches!(preset, ModelPreset::Kanaria) {
+        return install_kanaria(directory, progress);
+    }
+    let artifact = preset.artifact();
     let destination = directory.join(artifact.filename);
     match fs::symlink_metadata(&destination) {
         Ok(metadata) if metadata.is_file() => {
@@ -99,6 +174,55 @@ pub fn install(
         .persist_noclobber(&destination)
         .map_err(|err| format!("モデルの保存を確定できません: {}", err.error))?;
     Ok(destination)
+}
+
+fn install_kanaria(directory: &Path, mut progress: impl FnMut(u64)) -> Result<PathBuf, String> {
+    let destination = directory.join(KANARIA_DIRECTORY);
+    match fs::symlink_metadata(&destination) {
+        Ok(metadata) if metadata.is_dir() => {
+            for artifact in &KANARIA_FILES {
+                verify_file(&destination.join(artifact.filename), artifact).map_err(|err| {
+                    format!("{err}。保存済みの Kanaria フォルダーを移動してから再試行してください")
+                })?;
+            }
+            return Ok(destination.join("model.json"));
+        }
+        Ok(_) => return Err("Kanaria の保存先に同名の項目があります".into()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(format!("Kanaria の保存先を確認できません: {err}")),
+    }
+
+    let staging = tempfile::tempdir_in(directory)
+        .map_err(|err| format!("Kanaria の一時フォルダーを作成できません: {err}"))?;
+    let total: u64 = KANARIA_FILES.iter().map(|file| file.bytes).sum();
+    let mut completed = 0;
+    for artifact in &KANARIA_FILES {
+        let temporary = download(staging.path(), artifact, |percent| {
+            progress((completed * 100 + artifact.bytes * percent) / total);
+        })?;
+        temporary
+            .persist_noclobber(staging.path().join(artifact.filename))
+            .map_err(|err| format!("Kanaria のファイルを保存できません: {}", err.error))?;
+        completed += artifact.bytes;
+    }
+    fs::rename(staging.path(), &destination)
+        .map_err(|err| format!("Kanaria の保存を確定できません: {err}"))?;
+    Ok(destination.join("model.json"))
+}
+
+pub(super) fn verify_file(path: &Path, artifact: &Artifact) -> Result<(), String> {
+    let metadata = fs::symlink_metadata(path)
+        .map_err(|err| format!("{} を確認できません: {err}", artifact.filename))?;
+    if !metadata.is_file() || metadata.len() != artifact.bytes {
+        return Err(format!(
+            "{} の種類またはサイズが一致しません",
+            artifact.filename
+        ));
+    }
+    let file =
+        File::open(path).map_err(|err| format!("{} を開けません: {err}", artifact.filename))?;
+    verify_and_copy(file, io::sink(), artifact, |_| {})
+        .map_err(|err| format!("{}: {err}", artifact.filename))
 }
 
 pub(super) fn download(

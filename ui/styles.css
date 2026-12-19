@@ -232,6 +232,11 @@ textarea {
   flex: 1;
 }
 
+[data-model-preset][hidden],
+#whisper-device-field[hidden] {
+  display: none;
+}
+
 .btn {
   appearance: none;
   border: 1px solid var(--border);

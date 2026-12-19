@@ -2,6 +2,7 @@ param(
     [ValidateSet("portable", "installer")]
     [string]$Target = "portable",
     [string]$Features = $env:JU_FEATURES,
+    [switch]$BundleCudaRuntime,
     [switch]$NoPause
 )
 
@@ -10,6 +11,7 @@ $ErrorActionPreference = "Stop"
 
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 $DistDir = Join-Path $RepoRoot "dist"
+$BuildDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $RepoRoot "target" }
 New-Item -ItemType Directory -Force -Path $DistDir | Out-Null
 
 function Initialize-MsvcX64Env {
@@ -156,6 +158,23 @@ try {
 
     $NeedsWhisper = ($EffectiveFeatures -match "(^|[,\s])(real-whisper|cuda)([,\s]|$)")
     $NeedsCuda = ($EffectiveFeatures -match "(^|[,\s])cuda([,\s]|$)")
+    $CudaResources = @{}
+    if ($BundleCudaRuntime) {
+        if (-not $NeedsCuda -or -not $env:JU_CUDA_RUNTIME_DIR) {
+            throw "CUDA runtime bundling requires the cuda feature and JU_CUDA_RUNTIME_DIR."
+        }
+        foreach ($Name in @("cudart64_12.dll", "cublas64_12.dll", "cublasLt64_12.dll", "cuda_cudart-LICENSE.txt", "libcublas-LICENSE.txt")) {
+            $Path = (Resolve-Path -LiteralPath (Join-Path $env:JU_CUDA_RUNTIME_DIR $Name)).Path.Replace('\', '/')
+            $CudaResources[$Path] = $Name
+        }
+    }
+    if ($NeedsWhisper -and $EffectiveFeatures -match "(^|[,\s])onnx-asr([,\s]|$)") {
+        # Match the MSVC runtime used by sherpa-onnx's static Windows libraries.
+        $env:CMAKE_POLICY_DEFAULT_CMP0091 = "NEW"
+        $env:CMAKE_MSVC_RUNTIME_LIBRARY = "MultiThreaded"
+        $BuildDir = Join-Path $BuildDir "onnx-asr"
+        $env:CARGO_TARGET_DIR = $BuildDir
+    }
 
     if ($NeedsCuda -and -not $HasVsCudaIntegration) {
         if ($HasNinja -and ($null -ne $VsMsvcEditionDir)) {
@@ -231,13 +250,16 @@ try {
             throw ("cargo build failed with exit code {0}" -f $LASTEXITCODE)
         }
 
-        $BuiltExe = Join-Path $RepoRoot "target\release\ju.exe"
+        $BuiltExe = Join-Path $BuildDir "release\ju.exe"
         if (-not (Test-Path -LiteralPath $BuiltExe)) {
             throw ("Expected binary not found: {0}" -f $BuiltExe)
         }
 
         $OutExe = Join-Path $DistDir "ju.exe"
         Copy-Item -LiteralPath $BuiltExe -Destination $OutExe -Force
+        foreach ($Path in $CudaResources.Keys) {
+            Copy-Item -LiteralPath $Path -Destination (Join-Path $DistDir $CudaResources[$Path]) -Force
+        }
         $Item = Get-Item -LiteralPath $OutExe
         $SizeMb = [Math]::Round($Item.Length / 1MB, 2)
         Write-Host ""
@@ -248,9 +270,17 @@ try {
     elseif ($Target -eq "installer") {
         $CargoTauri = Get-Command "cargo-tauri" -ErrorAction SilentlyContinue
         $NpxCmd = Get-Command "npx" -ErrorAction SilentlyContinue
+        $BundleArgs = @()
+        if ($CudaResources.Count -gt 0) {
+            New-Item -ItemType Directory -Path $BuildDir -Force | Out-Null
+            $CudaConfig = Join-Path $BuildDir "tauri.cuda-resources.json"
+            $Json = @{ bundle = @{ resources = $CudaResources } } | ConvertTo-Json -Depth 5
+            [IO.File]::WriteAllText($CudaConfig, $Json, [Text.UTF8Encoding]::new($false))
+            $BundleArgs = @("--config", $CudaConfig)
+        }
 
         if ($null -ne $CargoTauri) {
-            $tauriArgs = @("tauri", "build", "--bundles", "nsis")
+            $tauriArgs = @("tauri", "build", "--bundles", "nsis") + $BundleArgs
             if ($EffectiveFeatures -ne "") {
                 $tauriArgs += @("--features", $EffectiveFeatures)
             }
@@ -261,7 +291,7 @@ try {
             }
         }
         elseif ($null -ne $NpxCmd) {
-            $npxArgs = @("--yes", "@tauri-apps/cli@2.13.0", "build", "--bundles", "nsis")
+            $npxArgs = @("--yes", "@tauri-apps/cli@2.13.0", "build", "--bundles", "nsis") + $BundleArgs
             if ($EffectiveFeatures -ne "") {
                 $npxArgs += @("--features", $EffectiveFeatures)
             }
@@ -280,7 +310,7 @@ try {
             throw "Missing Tauri CLI."
         }
 
-        $NsisDir = Join-Path $RepoRoot "target\release\bundle\nsis"
+        $NsisDir = Join-Path $BuildDir "release\bundle\nsis"
         if (-not (Test-Path -LiteralPath $NsisDir)) {
             throw ("NSIS output directory not found: {0}" -f $NsisDir)
         }

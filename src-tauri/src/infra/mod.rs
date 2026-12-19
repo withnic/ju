@@ -6,6 +6,8 @@ pub mod audio_playback;
 pub mod glossary_editor;
 pub mod glossary_watcher;
 pub mod http_client;
+#[cfg(feature = "onnx-asr")]
+mod kanaria_engine;
 pub mod llama_server_install;
 pub mod model_download;
 pub mod orchestrator;

@@ -66,7 +66,7 @@ pub struct GlossarySummary {
     pub modes: Vec<GlossaryModeSummary>,
 }
 
-/// Result returned when reloading or loading a GGUF Whisper model.
+/// Result returned when loading or reloading a speech recognition model.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReloadModelResult {
     pub backend: ComputeBackend,
@@ -369,7 +369,8 @@ impl AppController {
         }
         let model_path = self.orchestrator.config().model_path;
         if model_path.trim().is_empty() {
-            let msg = "model_path is empty; specify a GGUF file before reloading".to_string();
+            let msg = "model_path is empty; specify a speech recognition model before reloading"
+                .to_string();
             self.orchestrator.record_error(msg.clone());
             return Err(JuError::ValidationError(msg));
         }
@@ -981,6 +982,13 @@ pub fn save_config(
 }
 
 #[tauri::command]
+pub fn get_available_model_presets() -> Vec<&'static str> {
+    model_download::available_presets()
+        .chain(std::iter::once("llama_server"))
+        .collect()
+}
+
+#[tauri::command]
 pub fn get_installed_models(
     app: AppHandle,
 ) -> Result<std::collections::HashMap<&'static str, PathBuf>, String> {
@@ -1408,11 +1416,17 @@ pub async fn pick_model_file(
     window: WebviewWindow,
     initial_path: Option<String>,
 ) -> Result<Option<String>, String> {
+    let (filter, extensions): (&str, &[&str]) =
+        match (cfg!(feature = "real-whisper"), cfg!(feature = "onnx-asr")) {
+            (true, true) => ("Whisper (.bin) / Kanaria (model.json)", &["bin", "json"]),
+            (false, true) => ("Kanaria (model.json)", &["json"]),
+            _ => ("Whisper (.bin)", &["bin"]),
+        };
     pick_single_file(
         window,
-        "Whisper モデルを選択 (GGML .bin)",
-        "Whisper Model (*.bin, *.gguf)",
-        &["bin", "gguf"],
+        "音声認識モデルを選択",
+        filter,
+        extensions,
         initial_path,
     )
     .await

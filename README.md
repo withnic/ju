@@ -59,9 +59,21 @@ UI・アイコンをすべて内蔵した **インストール不要の単体 `.
 
 ### 4. モデルの入手
 
-設定画面の「モデル・翻訳」から Whisper large-v3-turbo、[Kotoba-Whisper v2.0](https://huggingface.co/kotoba-tech/kotoba-whisper-v2.0-ggml)、PLaMo 3 Translate をインストールできます。インストールが終わると、そのファイルを設定して読み込みます。翻訳用の `llama-server` も同じ画面からインストールできます（Windows x64/ARM64 と Apple Silicon Mac）。翻訳モデルが設定済みなら、インストール後に翻訳モデルを読み込みます。
+設定画面の「モデル・翻訳」には、このビルドで使える音声認識モデルが表示されます。
+
+| 配布版 | 音声認識モデル |
+| :--- | :--- |
+| Windows ONNX 版 | Kanaria v1.0 INT8（CPU） |
+| Windows CUDA 版 | Whisper large-v3-turbo または Kotoba-Whisper v2.0（NVIDIA GPU 優先） |
+| macOS 版 | Whisper large-v3-turbo または Kotoba-Whisper v2.0（Metal 優先） |
+
+Windows の ONNX 版と CUDA 版は、リリースのファイル名に `-onnx-` または `-cuda-` が入ります。CUDA 版は NVIDIA ドライバーが必要です。CUDA ポータブル版は ZIP を展開し、同梱 DLL と同じフォルダーの `ju.exe` を起動してください。
+
+各版とも、翻訳には PLaMo 3 Translate と `llama-server` を使います。翻訳モデルと `llama-server` のインストールは同じ画面から行えます（Windows x64/ARM64 と Apple Silicon Mac）。
 
 手元のモデルは同じ画面でファイルパスを入力するか、「参照…」で指定できます。自分でダウンロードする場合は、次の配布元を参照してください。
+
+Windows の試験ビルドは `-Features 'real-whisper,onnx-asr'` で Kanaria v1.0 INT8 を有効にできます。公式配布の `encoder.q8.onnx`、`decoder.onnx`、`joiner.onnx`、`tokens.txt`、`model.json` を同じフォルダーに置き、モデル欄で `model.json` を選びます。Kanaria は CPU で日本語を認識します。[公式 Kanaria v1.0](https://huggingface.co/Parakeet-Inc/kanaria/tree/v1.0/onnx/v1_0)
 
 - **Whisper（文字起こし・必須）**: [ggerganov/whisper.cpp](https://huggingface.co/ggerganov/whisper.cpp)（MIT ライセンス）から whisper.cpp 用の標準の Whisper モデル（`ggml-*.bin`）をダウンロードします。迷ったら次のどれかを選んでください。
 
@@ -158,12 +170,14 @@ pwsh ./release.ps1 tag          # PR をマージしたあと、main でタグ�
 
 | 成果物 | 内容 |
 | :--- | :--- |
-| `ju_<ver>_x64-setup.exe` | Windows NSIS インストーラー（`real-whisper`、CPU 推論） |
-| `ju_<ver>_x64-portable.exe` | Windows 単体バイナリ（`real-whisper`、CPU 推論） |
+| `ju_<ver>_x64-onnx-setup.exe` | Windows ONNX 版インストーラー |
+| `ju_<ver>_x64-onnx-portable.exe` | Windows ONNX 版単体バイナリ |
+| `ju_<ver>_x64-cuda-setup.exe` | Windows CUDA 版インストーラー |
+| `ju_<ver>_x64-cuda-portable.zip` | Windows CUDA 版ポータブル一式 |
 | `ju_<ver>_aarch64.dmg` | macOS（Apple Silicon、`metal`） |
-| `SHA256SUMS.txt` | 上の 3 つの SHA-256（リリースノートの末尾にも載せる） |
+| `SHA256SUMS.txt` | 配布パッケージの SHA-256（リリースノートの末尾にも載せる） |
 
 - **試し実行**: GitHub の Actions → Release → Run workflow で、タグを空のまま実行すると、選んだブランチをビルドして成果物を Actions の Artifacts に 7 日間残します。タグとリリースは作りません。実行できるのは、このリポジトリに書き込み権限がある人だけです。
 - **バージョン固定**: Actions はコミット SHA で、Rust は `1.100.1` で、Tauri CLI は `2.13.0`（`cargo install --locked`）で固定しています。上げるときは `.github/workflows/release.yml` の `RUST_TOOLCHAIN` / `TAURI_CLI_VERSION` と `uses:` の SHA を書き換えてください。
-- CI のランナーには CUDA Toolkit がないため、Windows 版は CPU 推論でビルドされます。CUDA 版が必要なときはローカルでビルドしてください。
+- CUDA 版の CI ビルドは、`scripts/setup-release-cuda.ps1` に固定した CUDA 12.8.1 のアーカイブを使います。
 - どちらも署名していません。Windows では SmartScreen の警告が出ます。macOS では Gatekeeper にブロックされるので、右クリック→「開く」で起動するか、`xattr -dr com.apple.quarantine /Applications/ju.app` を実行してください。

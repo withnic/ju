@@ -128,8 +128,9 @@
           <h2>音声認識モデル（入力: 日本語）</h2>
           <div class="form-grid">
             <div class="row">
-              <button type="button" class="btn" data-model-preset="whisper" data-model-name="Whisper">Whisper をインストール（547 MiB）</button>
-              <button type="button" class="btn" data-model-preset="kotoba_whisper" data-model-name="Kotoba-Whisper">Kotoba-Whisper をインストール（1.42 GiB）</button>
+              <button type="button" class="btn" data-model-preset="whisper" data-model-name="Whisper" hidden>Whisper をインストール（547 MiB）</button>
+              <button type="button" class="btn" data-model-preset="kotoba_whisper" data-model-name="Kotoba-Whisper" hidden>Kotoba-Whisper をインストール（1.42 GiB）</button>
+              <button type="button" class="btn" data-model-preset="kanaria" data-model-name="Kanaria v1.0" hidden>Kanaria v1.0 をインストール（274 MiB）</button>
             </div>
             <p id="recognition-install-status" class="hint" role="status" hidden></p>
             <label class="field">
@@ -140,7 +141,7 @@
                 <button id="reload-model-btn" type="button" class="btn btn--secondary">モデル再読込</button>
               </div>
             </label>
-            <label class="field" for="whisper-device-select">
+            <label class="field" for="whisper-device-select" id="whisper-device-field">
               <span>音声認識に使うデバイス</span>
               <select id="whisper-device-select">
                 <option value="auto">自動（対応 GPU を優先）</option>

@@ -9,6 +9,8 @@ use ju_core::features::audio::service::TARGET_SAMPLE_RATE_HZ;
 use ju_core::features::config::model::WhisperDevice;
 use ju_core::shared::error::{JuError, JuResult};
 
+#[cfg(feature = "onnx-asr")]
+use super::kanaria_engine::KanariaEngine;
 use crate::infra::storage::validate_existing_file_path;
 
 #[cfg(feature = "real-whisper")]
@@ -194,6 +196,8 @@ pub struct WhisperRsEngine {
     loaded_path: Option<PathBuf>,
     backend: Option<ComputeBackend>,
     device: WhisperDevice,
+    #[cfg(feature = "onnx-asr")]
+    kanaria: Option<KanariaEngine>,
     #[cfg(feature = "real-whisper")]
     context: Option<whisper_rs::WhisperContext>,
 }
@@ -205,6 +209,8 @@ impl WhisperRsEngine {
             loaded_path: None,
             backend: None,
             device: WhisperDevice::Auto,
+            #[cfg(feature = "onnx-asr")]
+            kanaria: None,
             #[cfg(feature = "real-whisper")]
             context: None,
         }
@@ -274,6 +280,27 @@ impl WhisperEngine for WhisperRsEngine {
     fn load_model(&mut self, model_path: &str) -> JuResult<ComputeBackend> {
         let canonical = validate_existing_file_path(model_path, "model_path")?;
 
+        if canonical
+            .file_name()
+            .is_some_and(|name| name == "model.json")
+        {
+            #[cfg(feature = "onnx-asr")]
+            {
+                self.kanaria = Some(KanariaEngine::load(&canonical)?);
+                #[cfg(feature = "real-whisper")]
+                {
+                    self.context = None;
+                }
+                self.loaded_path = Some(canonical);
+                self.backend = Some(ComputeBackend::Cpu);
+                return Ok(ComputeBackend::Cpu);
+            }
+            #[cfg(not(feature = "onnx-asr"))]
+            return Err(JuError::InferenceError(
+                "Kanaria を使用するには onnx-asr 対応ビルドが必要です".into(),
+            ));
+        }
+
         #[cfg(feature = "real-whisper")]
         {
             inspect_model_header(&canonical)?;
@@ -283,6 +310,10 @@ impl WhisperEngine for WhisperRsEngine {
                 WhisperDevice::Cpu => None,
             };
             let (ctx, backend) = Self::load_context_with_fallback(&native_path, gpu)?;
+            #[cfg(feature = "onnx-asr")]
+            {
+                self.kanaria = None;
+            }
             self.context = Some(ctx);
             self.loaded_path = Some(canonical);
             self.backend = Some(backend);
@@ -326,6 +357,19 @@ impl WhisperEngine for WhisperRsEngine {
             return Err(JuError::AudioError(
                 "cannot run inference on empty PCM buffer".to_string(),
             ));
+        }
+
+        #[cfg(feature = "onnx-asr")]
+        if let Some(engine) = &self.kanaria {
+            if request.translate || request.language.as_deref().is_some_and(|lang| lang != "ja") {
+                return Err(JuError::InferenceError(
+                    "Kanaria は日本語の文字起こしに対応します".into(),
+                ));
+            }
+            return Ok(TranscriptionOutput {
+                text: engine.transcribe(pcm_16khz_mono)?,
+                backend: ComputeBackend::Cpu,
+            });
         }
 
         #[cfg(feature = "real-whisper")]
