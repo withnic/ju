@@ -2,12 +2,17 @@ param(
     [ValidateSet("portable", "installer")]
     [string]$Target = "portable",
     [string]$Features = $env:JU_FEATURES,
+    [string]$OutputName = "ju.exe",
     [switch]$BundleCudaRuntime,
     [switch]$NoPause
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
+
+if ([string]::IsNullOrWhiteSpace($OutputName) -or $OutputName -match '[\\/]' -or $OutputName -eq "." -or $OutputName -eq "..") {
+    throw "OutputName must be a plain file name."
+}
 
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 $DistDir = Join-Path $RepoRoot "dist"
@@ -157,6 +162,7 @@ try {
     }
 
     $NeedsWhisper = ($EffectiveFeatures -match "(^|[,\s])(real-whisper|cuda)([,\s]|$)")
+    $NeedsOnnx = ($EffectiveFeatures -match "(^|[,\s])onnx-asr([,\s]|$)")
     $NeedsCuda = ($EffectiveFeatures -match "(^|[,\s])cuda([,\s]|$)")
     $CudaResources = @{}
     if ($BundleCudaRuntime) {
@@ -168,11 +174,15 @@ try {
             $CudaResources[$Path] = $Name
         }
     }
-    if ($NeedsWhisper -and $EffectiveFeatures -match "(^|[,\s])onnx-asr([,\s]|$)") {
+    if ($NeedsWhisper -and $NeedsOnnx) {
         # Match the MSVC runtime used by sherpa-onnx's static Windows libraries.
         $env:CMAKE_POLICY_DEFAULT_CMP0091 = "NEW"
         $env:CMAKE_MSVC_RUNTIME_LIBRARY = "MultiThreaded"
         $BuildDir = Join-Path $BuildDir "onnx-asr"
+        $env:CARGO_TARGET_DIR = $BuildDir
+    }
+    elseif ($NeedsOnnx) {
+        $BuildDir = Join-Path $BuildDir "onnx"
         $env:CARGO_TARGET_DIR = $BuildDir
     }
 
@@ -255,7 +265,7 @@ try {
             throw ("Expected binary not found: {0}" -f $BuiltExe)
         }
 
-        $OutExe = Join-Path $DistDir "ju.exe"
+        $OutExe = Join-Path $DistDir $OutputName
         Copy-Item -LiteralPath $BuiltExe -Destination $OutExe -Force
         foreach ($Path in $CudaResources.Keys) {
             Copy-Item -LiteralPath $Path -Destination (Join-Path $DistDir $CudaResources[$Path]) -Force

@@ -4,7 +4,8 @@
   "description": "Minimal capability for ju settings and status badge windows",
   "windows": [
     "main",
-    "badge"
+    "badge",
+    "quick-glossary"
   ],
   "permissions": [
     "core:event:default"

@@ -1,5 +1,6 @@
 use serde_yaml::{Mapping, Value};
 
+use crate::features::glossary::model::AliasScope;
 use crate::features::glossary::service::parse_glossary_yaml;
 use crate::shared::clock::utc_compact_timestamp;
 use crate::shared::error::{JuError, JuResult};
@@ -200,17 +201,80 @@ fn validate_new_aliases(term: &str, aliases: &[String]) -> JuResult<Vec<String>>
     Ok(out)
 }
 
-/// Adds `term` with `aliases`, or appends the new aliases to the first existing `term` entry.
-pub fn add_term(
+fn validate_scope_modes(
+    document: &GlossaryDocument,
+    raw_modes: &[String],
+) -> JuResult<Vec<String>> {
+    let mut cleaned: Vec<String> = Vec::new();
+    for raw in raw_modes {
+        let name = validate_glossary_text("モード名", raw, MAX_NAME_CHARS)?;
+        if name.eq_ignore_ascii_case(GLOBAL_SCOPE) {
+            return Err(JuError::ValidationError(
+                "モード名に global は使えません".to_string(),
+            ));
+        }
+        if !cleaned.contains(&name) {
+            cleaned.push(name);
+        }
+    }
+    if cleaned.is_empty() {
+        return Err(JuError::ValidationError(
+            "適用するモードを 1 つ以上選んでください".to_string(),
+        ));
+    }
+    let key_name = mode_key(document)?;
+    let modes_map = document.doc.get(key_name).and_then(Value::as_mapping);
+    for name in &cleaned {
+        let exists = modes_map.is_some_and(|map| find_mode_key(map, name).is_some());
+        if !exists {
+            return Err(missing_mode(name));
+        }
+    }
+    Ok(cleaned)
+}
+
+fn ensure_alias_modes_mut<'a>(map: &'a mut Mapping, term: &str) -> JuResult<&'a mut Mapping> {
+    let modes_slot = map
+        .entry(key(KEY_ALIAS_MODES))
+        .or_insert_with(|| Value::Mapping(Mapping::new()));
+    if modes_slot.is_null() {
+        *modes_slot = Value::Mapping(Mapping::new());
+    }
+    modes_slot.as_mapping_mut().ok_or_else(|| {
+        JuError::ValidationError(format!(
+            "語『{term}』の alias_modes がマッピングではありません"
+        ))
+    })
+}
+
+/// Normalizes a quick-registration alias candidate from selection/clipboard.
+/// Returns `None` when empty, multi-line/control-containing, or longer than [`MAX_NAME_CHARS`].
+pub fn normalize_quick_alias_candidate(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().any(char::is_control)
+        || trimmed.chars().count() > MAX_NAME_CHARS
+    {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+/// Adds `term` with `aliases` and explicit `scope`, or appends new aliases to the first matching entry.
+pub fn add_term_with_scope(
     document: &mut GlossaryDocument,
     term: &str,
     aliases: &[String],
-    context_only: bool,
+    scope: &AliasScope,
     note: &str,
 ) -> JuResult<EditOutcome> {
     let term = validate_glossary_text("表記", term, MAX_NAME_CHARS)?;
     let aliases = validate_new_aliases(&term, aliases)?;
     let note = validate_note(note)?;
+    let validated_modes = match scope {
+        AliasScope::Modes(raw_modes) => Some(validate_scope_modes(document, raw_modes)?),
+        AliasScope::Global | AliasScope::ContextOnly => None,
+    };
 
     let mut new_aliases = Vec::new();
     for alias in aliases {
@@ -243,10 +307,24 @@ pub fn add_term(
         map.insert(key(KEY_TERM), Value::String(term));
         map.insert(
             key(KEY_ALIASES),
-            Value::Sequence(new_aliases.into_iter().map(Value::String).collect()),
+            Value::Sequence(new_aliases.iter().cloned().map(Value::String).collect()),
         );
-        if context_only {
-            map.insert(key(KEY_CONTEXT_ONLY), Value::Bool(true));
+        match scope {
+            AliasScope::Global => {}
+            AliasScope::ContextOnly => {
+                map.insert(key(KEY_CONTEXT_ONLY), Value::Bool(true));
+            }
+            AliasScope::Modes(_) => {
+                let mode_list = validated_modes.unwrap_or_default();
+                let mut alias_modes = Mapping::new();
+                for alias in new_aliases {
+                    alias_modes.insert(
+                        Value::String(alias),
+                        Value::Sequence(mode_list.iter().cloned().map(Value::String).collect()),
+                    );
+                }
+                map.insert(key(KEY_ALIAS_MODES), Value::Mapping(alias_modes));
+            }
         }
         if let Some(note) = note {
             map.insert(key(KEY_NOTE), Value::String(note));
@@ -285,25 +363,31 @@ pub fn add_term(
     })?;
     alias_seq.extend(new_aliases.iter().cloned().map(Value::String));
 
-    if existing_context_only != context_only && !new_aliases.is_empty() {
-        let modes_slot = map
-            .entry(key(KEY_ALIAS_MODES))
-            .or_insert_with(|| Value::Mapping(Mapping::new()));
-        if modes_slot.is_null() {
-            *modes_slot = Value::Mapping(Mapping::new());
-        }
-        let modes = modes_slot.as_mapping_mut().ok_or_else(|| {
-            JuError::ValidationError(format!(
-                "語『{term}』の alias_modes がマッピングではありません"
-            ))
-        })?;
-        for alias in &new_aliases {
-            let target = if context_only {
-                Value::Sequence(Vec::new())
-            } else {
-                key(GLOBAL_SCOPE)
-            };
-            modes.insert(Value::String(alias.clone()), target);
+    if !new_aliases.is_empty() {
+        match scope {
+            AliasScope::Modes(_) => {
+                let mode_list = validated_modes.unwrap_or_default();
+                let modes = ensure_alias_modes_mut(map, &term)?;
+                for alias in &new_aliases {
+                    modes.insert(
+                        Value::String(alias.clone()),
+                        Value::Sequence(mode_list.iter().cloned().map(Value::String).collect()),
+                    );
+                }
+            }
+            AliasScope::Global if existing_context_only => {
+                let modes = ensure_alias_modes_mut(map, &term)?;
+                for alias in &new_aliases {
+                    modes.insert(Value::String(alias.clone()), key(GLOBAL_SCOPE));
+                }
+            }
+            AliasScope::ContextOnly if !existing_context_only => {
+                let modes = ensure_alias_modes_mut(map, &term)?;
+                for alias in &new_aliases {
+                    modes.insert(Value::String(alias.clone()), Value::Sequence(Vec::new()));
+                }
+            }
+            AliasScope::Global | AliasScope::ContextOnly => {}
         }
     }
 
@@ -325,6 +409,22 @@ pub fn add_term(
             .push("別名はすべてこの語にすでにあります".to_string());
     }
     Ok(outcome)
+}
+
+/// Adds `term` with `aliases`, or appends the new aliases to the first existing `term` entry.
+pub fn add_term(
+    document: &mut GlossaryDocument,
+    term: &str,
+    aliases: &[String],
+    context_only: bool,
+    note: &str,
+) -> JuResult<EditOutcome> {
+    let scope = if context_only {
+        AliasScope::ContextOnly
+    } else {
+        AliasScope::Global
+    };
+    add_term_with_scope(document, term, aliases, &scope, note)
 }
 
 /// Lists `(other term, matched text)` where a new alias and another term's alias or
@@ -1132,5 +1232,76 @@ mod tests {
             .iter()
             .all(|n| n == "voice-glossary-20261216-010203Z.yaml"));
         assert_eq!(backups_to_remove(&names, 0).len(), 1);
+    }
+
+    #[test]
+    fn add_term_with_scope_writes_and_merges_modes() {
+        use crate::features::glossary::model::AliasModeTarget;
+        let mut d = doc(SAMPLE);
+        let out = add_term_with_scope(
+            &mut d,
+            "Tauri",
+            &strings(&["たうり", "タウリ"]),
+            &AliasScope::Modes(strings(&[" プログラミング ", "プログラミング"])),
+            "フレームワーク",
+        )
+        .expect("add with mode scope");
+        assert!(!out.merged_into_existing);
+
+        // Merge into existing term while preserving existing alias_modes.
+        let merged = add_term_with_scope(
+            &mut d,
+            "Rust",
+            &strings(&["らすと"]),
+            &AliasScope::Modes(strings(&["プログラミング"])),
+            "",
+        )
+        .expect("merge mode scope");
+        assert!(merged.merged_into_existing);
+
+        let g = roundtrip(&d);
+        let tauri = g.terms.iter().find(|t| t.term == "Tauri").expect("tauri");
+        assert!(!tauri.context_only);
+        assert_eq!(
+            tauri.alias_modes.get("たうり"),
+            Some(&AliasModeTarget::Modes(strings(&["プログラミング"])))
+        );
+        assert_eq!(
+            tauri.alias_modes.get("タウリ"),
+            Some(&AliasModeTarget::Modes(strings(&["プログラミング"])))
+        );
+        let rust = g.terms.iter().find(|t| t.term == "Rust").expect("rust");
+        assert_eq!(
+            rust.alias_modes.get("ラスト"),
+            Some(&AliasModeTarget::Modes(Vec::new()))
+        );
+        assert_eq!(
+            rust.alias_modes.get("らすと"),
+            Some(&AliasModeTarget::Modes(strings(&["プログラミング"])))
+        );
+
+        // Rejects empty, global, and missing modes.
+        for bad in [
+            AliasScope::Modes(Vec::new()),
+            AliasScope::Modes(strings(&["global"])),
+            AliasScope::Modes(strings(&["存在しない"])),
+        ] {
+            assert!(add_term_with_scope(&mut d, "Bad", &strings(&["ばっど"]), &bad, "").is_err());
+        }
+    }
+
+    #[test]
+    fn normalize_quick_alias_candidate_filters_invalid_inputs() {
+        assert_eq!(
+            normalize_quick_alias_candidate("  たうり  "),
+            Some("たうり".to_string())
+        );
+        assert_eq!(normalize_quick_alias_candidate("   "), None);
+        assert_eq!(normalize_quick_alias_candidate("line1\nline2"), None);
+        assert_eq!(normalize_quick_alias_candidate("a\tb"), None);
+        let too_long = "あ".repeat(MAX_NAME_CHARS + 1);
+        assert_eq!(normalize_quick_alias_candidate(&too_long), None);
+        let exact = "あ".repeat(MAX_NAME_CHARS);
+        assert_eq!(normalize_quick_alias_candidate(&exact), Some(exact));
     }
 }

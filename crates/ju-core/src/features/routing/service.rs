@@ -1,6 +1,6 @@
 use crate::features::audio::model::AudioMetadata;
 use crate::features::config::model::{AppConfig, ModeBehavior, PasteShortcut};
-use crate::features::routing::model::{EndpointPayload, OutputPlan, TargetOs};
+use crate::features::routing::model::{CopyShortcut, EndpointPayload, OutputPlan, TargetOs};
 use crate::shared::clock::Clock;
 
 /// Resolves the keyboard shortcut used to paste into the active application.
@@ -39,6 +39,27 @@ pub fn resolve_paste_shortcut(
     }
 
     PasteShortcut::CtrlV
+}
+
+/// Resolves the keyboard shortcut used to copy selected text from the active application.
+///
+/// Mirrors [`resolve_paste_shortcut`] so WSL terminals receive `Ctrl+Shift+C` instead of `Ctrl+C`.
+pub fn resolve_copy_shortcut(
+    active_app: &str,
+    wsl_terminal_processes: &[String],
+    target_os: TargetOs,
+    override_shortcut: Option<&PasteShortcut>,
+) -> CopyShortcut {
+    match resolve_paste_shortcut(
+        active_app,
+        wsl_terminal_processes,
+        target_os,
+        override_shortcut,
+    ) {
+        PasteShortcut::CtrlV => CopyShortcut::CtrlC,
+        PasteShortcut::CtrlShiftV => CopyShortcut::CtrlShiftC,
+        PasteShortcut::CmdV => CopyShortcut::CmdC,
+    }
 }
 
 /// Builds an [`EndpointPayload`] stamped with the injected [`Clock`].
@@ -283,5 +304,31 @@ mod tests {
         assert_eq!(built.source_text, "日本語");
         assert_eq!(built.text, "日本語\nJapanese");
         assert_eq!(built.target_lang.as_deref(), Some("en"));
+    }
+
+    #[test]
+    fn resolves_copy_shortcut_for_wsl_windows_macos_and_override() {
+        let wsl_list = AppConfig::default().wsl_terminal_processes;
+        assert_eq!(
+            resolve_copy_shortcut("WindowsTerminal.exe", &wsl_list, TargetOs::Windows, None),
+            CopyShortcut::CtrlShiftC
+        );
+        assert_eq!(
+            resolve_copy_shortcut("Code.exe", &wsl_list, TargetOs::Windows, None),
+            CopyShortcut::CtrlC
+        );
+        assert_eq!(
+            resolve_copy_shortcut("Terminal", &wsl_list, TargetOs::MacOs, None),
+            CopyShortcut::CmdC
+        );
+        assert_eq!(
+            resolve_copy_shortcut(
+                "WindowsTerminal.exe",
+                &wsl_list,
+                TargetOs::Windows,
+                Some(&PasteShortcut::CtrlV),
+            ),
+            CopyShortcut::CtrlC
+        );
     }
 }

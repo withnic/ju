@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
-use global_hotkey::GlobalHotKeyEvent;
+use global_hotkey::{GlobalHotKeyEvent, HotKeyState};
 use ju_core::features::config::model::ScreenPoint;
 use ju_core::features::glossary::model::VoiceGlossary;
 use ju_core::shared::error::{JuError, JuResult};
@@ -23,8 +23,8 @@ use crate::infra::glossary_watcher::{
 use crate::infra::http_client::ReqwestEndpointClient;
 use crate::infra::orchestrator::{AppState, Orchestrator};
 use crate::infra::os_adapter::{
-    from_global_hotkey_state, parse_hotkey_binding, GlobalHotkeyRegistrar, HotkeyKeyEvent,
-    NativeOsAdapter, TokioDelayScheduler, AUTOSTART_ARG,
+    from_global_hotkey_state, parse_hotkey_binding, validate_quick_register_hotkey,
+    GlobalHotkeyRegistrar, HotkeyKeyEvent, NativeOsAdapter, TokioDelayScheduler, AUTOSTART_ARG,
 };
 use crate::infra::storage::{validate_existing_file_path, AppStorage};
 use crate::infra::translation_engine::LlamaServerTranslationEngine;
@@ -35,8 +35,9 @@ use crate::presentation::badge::{
 };
 use crate::presentation::commands::{
     add_app_to_mode, add_glossary_mode, add_glossary_term, check_glossary_aliases,
-    get_app_candidates, list_glossary_modes, list_glossary_terms, remove_app_from_mode,
-    remove_glossary_alias, remove_glossary_mode, remove_glossary_term,
+    get_app_candidates, get_quick_register_context, list_glossary_modes, list_glossary_terms,
+    remove_app_from_mode, remove_glossary_alias, remove_glossary_mode, remove_glossary_term,
+    GLOSSARY_UPDATED_EVENT,
 };
 use crate::presentation::commands::{
     clear_training_log, delete_training_stock, emit_status_events, export_training_data,
@@ -55,11 +56,33 @@ thread_local! {
     static MAIN_HOTKEY_REGISTRAR: RefCell<Option<GlobalHotkeyRegistrar>> = const { RefCell::new(None) };
 }
 
+#[derive(Debug, Default, Clone, Copy)]
+struct RegisteredHotkeyIds {
+    recording: Option<u32>,
+    quick_register: Option<u32>,
+}
+
 struct TauriHotkeyReloader {
     app: AppHandle,
     orchestrator: Arc<Orchestrator>,
     hotkey_events: mpsc::Sender<HotkeyKeyEvent>,
+    hotkey_ids: Arc<Mutex<RegisteredHotkeyIds>>,
     home_dirs: Vec<String>,
+}
+
+fn ensure_main_hotkey_registrar(
+    slot: &mut Option<GlobalHotkeyRegistrar>,
+    hotkey_events: mpsc::Sender<HotkeyKeyEvent>,
+) -> JuResult<&mut GlobalHotkeyRegistrar> {
+    if slot.is_none() {
+        *slot = Some(
+            GlobalHotkeyRegistrar::new()?.with_modifier_callback(Arc::new(move |ev| {
+                let _ = hotkey_events.send(ev);
+            })),
+        );
+    }
+    slot.as_mut()
+        .ok_or_else(|| JuError::OutputError("hotkey registrar missing".to_string()))
 }
 
 impl HotkeyReloader for TauriHotkeyReloader {
@@ -67,37 +90,75 @@ impl HotkeyReloader for TauriHotkeyReloader {
         parse_hotkey_binding(spec)?;
         let spec_owned = spec.to_string();
         let hotkey_events = self.hotkey_events.clone();
+        let hotkey_ids = Arc::clone(&self.hotkey_ids);
         let app = self.app.clone();
         let orchestrator = Arc::clone(&self.orchestrator);
         let home_dirs = self.home_dirs.clone();
         self.app
             .run_on_main_thread(move || {
-                let res = MAIN_HOTKEY_REGISTRAR.with(|slot| -> JuResult<()> {
+                let res = MAIN_HOTKEY_REGISTRAR.with(|slot| -> JuResult<Option<u32>> {
                     let mut guard = slot.borrow_mut();
-                    if guard.is_none() {
-                        *guard = Some(GlobalHotkeyRegistrar::new()?.with_modifier_callback(
-                            Arc::new(move |ev| {
-                                let _ = hotkey_events.send(ev);
-                            }),
-                        ));
-                    }
-                    if let Some(registrar) = guard.as_mut() {
-                        registrar.register(&spec_owned)?;
-                    }
-                    Ok(())
+                    let registrar = ensure_main_hotkey_registrar(&mut guard, hotkey_events)?;
+                    registrar.register(&spec_owned)
                 });
-                if let Err(err) = res {
-                    orchestrator.record_error(mask_sensitive_text(&err.to_string(), &home_dirs));
-                    if let Some(controller) = app.try_state::<Arc<AppController>>() {
-                        emit_status_events(&app, &controller);
+                match res {
+                    Ok(id) => {
+                        let mut ids = hotkey_ids.lock().unwrap_or_else(|e| e.into_inner());
+                        ids.recording = id;
+                    }
+                    Err(err) => {
+                        orchestrator
+                            .record_error(mask_sensitive_text(&err.to_string(), &home_dirs));
+                        if let Some(controller) = app.try_state::<Arc<AppController>>() {
+                            emit_status_events(&app, &controller);
+                        }
                     }
                 }
             })
             .map_err(|err| JuError::OutputError(format!("failed to schedule hotkey update: {err}")))
     }
+
+    fn register_quick_register_hotkey(&self, spec: &str) -> JuResult<()> {
+        validate_quick_register_hotkey(spec)?;
+        let spec_owned = spec.to_string();
+        let hotkey_events = self.hotkey_events.clone();
+        let hotkey_ids = Arc::clone(&self.hotkey_ids);
+        let app = self.app.clone();
+        let orchestrator = Arc::clone(&self.orchestrator);
+        let home_dirs = self.home_dirs.clone();
+        self.app
+            .run_on_main_thread(move || {
+                let res = MAIN_HOTKEY_REGISTRAR.with(|slot| -> JuResult<Option<u32>> {
+                    let mut guard = slot.borrow_mut();
+                    let registrar = ensure_main_hotkey_registrar(&mut guard, hotkey_events)?;
+                    registrar.register_quick_register(&spec_owned)
+                });
+                match res {
+                    Ok(id) => {
+                        let mut ids = hotkey_ids.lock().unwrap_or_else(|e| e.into_inner());
+                        ids.quick_register = id;
+                    }
+                    Err(err) => {
+                        orchestrator.record_non_fatal_error(mask_sensitive_text(
+                            &err.to_string(),
+                            &home_dirs,
+                        ));
+                    }
+                }
+                if let Some(controller) = app.try_state::<Arc<AppController>>() {
+                    emit_status_events(&app, &controller);
+                }
+            })
+            .map_err(|err| {
+                JuError::OutputError(format!(
+                    "failed to schedule quick-register hotkey update: {err}"
+                ))
+            })
+    }
 }
 
 struct TauriGlossaryReloader {
+    app: AppHandle,
     watcher: Mutex<Option<GlossaryWatcher>>,
     orchestrator: Arc<Orchestrator>,
     home_dirs: Vec<String>,
@@ -105,6 +166,7 @@ struct TauriGlossaryReloader {
 
 impl TauriGlossaryReloader {
     fn start_watching(&self, path: &str) -> JuResult<VoiceGlossary> {
+        let app = self.app.clone();
         let orchestrator = Arc::clone(&self.orchestrator);
         let home_dirs = self.home_dirs.clone();
         let watcher = GlossaryWatcher::start(
@@ -114,6 +176,7 @@ impl TauriGlossaryReloader {
             move |event| match event {
                 GlossaryReloadEvent::Reloaded(glossary) => {
                     orchestrator.update_glossary(glossary);
+                    let _ = app.emit(GLOSSARY_UPDATED_EVENT, ());
                 }
                 GlossaryReloadEvent::Error(err) => {
                     orchestrator.record_error(mask_sensitive_text(&err.to_string(), &home_dirs));
@@ -145,22 +208,44 @@ impl GlossaryReloader for TauriGlossaryReloader {
     }
 }
 
-fn spawn_hotkey_event_listener(orchestrator: Arc<Orchestrator>) -> mpsc::Sender<HotkeyKeyEvent> {
+fn spawn_hotkey_event_listener(
+    app: AppHandle,
+    orchestrator: Arc<Orchestrator>,
+    hotkey_ids: Arc<Mutex<RegisteredHotkeyIds>>,
+) -> mpsc::Sender<HotkeyKeyEvent> {
     let (events, receiver) = mpsc::channel();
+    let rec_orchestrator = Arc::clone(&orchestrator);
     std::thread::spawn(move || {
         while let Ok(event) = receiver.recv() {
-            if orchestrator.loaded_model_path().is_none() {
+            if rec_orchestrator.loaded_model_path().is_none() {
                 continue;
             }
-            let _ = orchestrator.handle_hotkey_event(event);
+            let _ = rec_orchestrator.handle_hotkey_event(event);
         }
     });
     let global_events = events.clone();
     std::thread::spawn(move || {
         for event in GlobalHotKeyEvent::receiver() {
-            if global_events
-                .send(from_global_hotkey_state(event.state))
-                .is_err()
+            let ids = *hotkey_ids.lock().unwrap_or_else(|e| e.into_inner());
+            if Some(event.id) == ids.quick_register {
+                if event.state == HotKeyState::Pressed
+                    && matches!(orchestrator.state(), AppState::Idle)
+                {
+                    if let Some(controller) = app.try_state::<Arc<AppController>>() {
+                        let controller = Arc::clone(&controller);
+                        let app_handle = app.clone();
+                        std::thread::spawn(move || {
+                            let ctx = controller.prepare_quick_register(true);
+                            presentation::tray::open_quick_glossary_window(&app_handle, &ctx);
+                        });
+                    }
+                }
+                continue;
+            }
+            if Some(event.id) == ids.recording
+                && global_events
+                    .send(from_global_hotkey_state(event.state))
+                    .is_err()
             {
                 break;
             }
@@ -340,14 +425,21 @@ pub fn run() -> JuResult<()> {
 
             let exe_path = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("ju"));
 
-            let hotkey_events = spawn_hotkey_event_listener(Arc::clone(&orchestrator));
+            let hotkey_ids = Arc::new(Mutex::new(RegisteredHotkeyIds::default()));
+            let hotkey_events = spawn_hotkey_event_listener(
+                app.handle().clone(),
+                Arc::clone(&orchestrator),
+                Arc::clone(&hotkey_ids),
+            );
             let hotkey_reloader: Arc<dyn HotkeyReloader> = Arc::new(TauriHotkeyReloader {
                 app: app.handle().clone(),
                 orchestrator: Arc::clone(&orchestrator),
                 hotkey_events: hotkey_events.clone(),
+                hotkey_ids: Arc::clone(&hotkey_ids),
                 home_dirs: home_dirs.clone(),
             });
             let glossary_reloader = Arc::new(TauriGlossaryReloader {
+                app: app.handle().clone(),
                 watcher: Mutex::new(None),
                 orchestrator: Arc::clone(&orchestrator),
                 home_dirs: home_dirs.clone(),
@@ -374,13 +466,23 @@ pub fn run() -> JuResult<()> {
                 }
             }
 
+            let mut quick_hotkey_err: Option<String> = None;
             let initial_hotkey_res = MAIN_HOTKEY_REGISTRAR.with(|slot| -> JuResult<()> {
                 let mut guard = slot.borrow_mut();
                 let mut registrar =
                     GlobalHotkeyRegistrar::new()?.with_modifier_callback(Arc::new(move |ev| {
                         let _ = hotkey_events.send(ev);
                     }));
-                registrar.register(&config.hotkey)?;
+                let rec_id = registrar.register(&config.hotkey)?;
+                let mut ids = hotkey_ids.lock().unwrap_or_else(|e| e.into_inner());
+                ids.recording = rec_id;
+                match registrar.register_quick_register(&config.quick_register_hotkey) {
+                    Ok(quick_id) => ids.quick_register = quick_id,
+                    Err(err) => {
+                        ids.quick_register = None;
+                        quick_hotkey_err = Some(err.to_string());
+                    }
+                }
                 *guard = Some(registrar);
                 Ok(())
             });
@@ -390,6 +492,8 @@ pub fn run() -> JuResult<()> {
 
             if let Some(first_err) = startup_errors.into_iter().next() {
                 orchestrator.record_error_if_inactive(mask_sensitive_text(&first_err, &home_dirs));
+            } else if let Some(err_msg) = quick_hotkey_err {
+                orchestrator.record_non_fatal_error(mask_sensitive_text(&err_msg, &home_dirs));
             }
 
             let recording_notify = Arc::new(tokio::sync::Notify::new());
@@ -424,7 +528,7 @@ pub fn run() -> JuResult<()> {
         })
         .on_window_event(|window, event| match event {
             WindowEvent::CloseRequested { api, .. } => {
-                if window.label() == "main" {
+                if window.label() == "main" || window.label() == "quick-glossary" {
                     api.prevent_close();
                     let _ = window.hide();
                 } else if window.label() == "badge" {
@@ -483,7 +587,8 @@ pub fn run() -> JuResult<()> {
             remove_glossary_mode,
             add_app_to_mode,
             remove_app_from_mode,
-            get_app_candidates
+            get_app_candidates,
+            get_quick_register_context
         ]);
 
     let app = builder

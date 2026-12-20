@@ -35,6 +35,20 @@
         "focusable": false,
         "skipTaskbar": true,
         "visible": true
+      },
+      {
+        "label": "quick-glossary",
+        "url": "quick-glossary.html",
+        "title": "単語を登録 - ju",
+        "width": 460,
+        "height": 440,
+        "minWidth": 380,
+        "minHeight": 360,
+        "resizable": true,
+        "alwaysOnTop": true,
+        "skipTaskbar": true,
+        "center": true,
+        "visible": false
       }
     ]
   },

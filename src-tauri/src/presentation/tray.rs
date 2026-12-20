@@ -5,10 +5,12 @@ use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{App, AppHandle, Emitter, Manager, Wry};
 
-use crate::presentation::commands::{emit_status_events, AppController};
+use crate::infra::orchestrator::QuickRegisterContext;
+use crate::presentation::commands::{emit_status_events, AppController, QUICK_GLOSSARY_OPEN_EVENT};
 use crate::presentation::mask_sensitive_text;
 
 pub const MENU_OPEN_SETTINGS: &str = "open_settings";
+pub const MENU_QUICK_REGISTER: &str = "quick_register";
 pub const MENU_RELOAD_MODEL: &str = "reload_model";
 pub const MENU_RELOAD_TRANSLATION_MODEL: &str = "reload_translation_model";
 pub const MENU_OUTPUT_JAPANESE_ONLY: &str = "output_japanese_only";
@@ -79,6 +81,16 @@ pub(crate) fn reveal_main_window(app: &AppHandle, tab: Option<&str>) {
     }
 }
 
+pub(crate) fn open_quick_glossary_window(app: &AppHandle, context: &QuickRegisterContext) {
+    if let Some(window) = app.get_webview_window("quick-glossary") {
+        let _ = window.unminimize();
+        let _ = window.center();
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+    let _ = app.emit(QUICK_GLOSSARY_OPEN_EVENT, context);
+}
+
 /// Creates the system tray icon and resident menu (settings / model reloads / output language
 /// switch / history / quit).
 pub fn setup_tray(app: &mut App) -> tauri::Result<()> {
@@ -89,6 +101,8 @@ pub fn setup_tray(app: &mut App) -> tauri::Result<()> {
 
     let open_settings =
         MenuItem::with_id(app, MENU_OPEN_SETTINGS, "設定を開く", true, None::<&str>)?;
+    let quick_register =
+        MenuItem::with_id(app, MENU_QUICK_REGISTER, "単語を登録…", true, None::<&str>)?;
     let reload_model =
         MenuItem::with_id(app, MENU_RELOAD_MODEL, "モデル再読込", true, None::<&str>)?;
     let reload_translation_model = MenuItem::with_id(
@@ -131,6 +145,7 @@ pub fn setup_tray(app: &mut App) -> tauri::Result<()> {
         app,
         &[
             &open_settings,
+            &quick_register,
             &reload_model,
             &reload_translation_model,
             &separator_a,
@@ -175,6 +190,14 @@ pub fn setup_tray(app: &mut App) -> tauri::Result<()> {
             match id {
                 MENU_OPEN_SETTINGS => {
                     reveal_main_window(app, Some(SETTINGS_FIRST_TAB));
+                }
+                MENU_QUICK_REGISTER => {
+                    let controller = Arc::clone(&app.state::<Arc<AppController>>());
+                    let app_handle = app.clone();
+                    std::thread::spawn(move || {
+                        let ctx = controller.prepare_quick_register(false);
+                        open_quick_glossary_window(&app_handle, &ctx);
+                    });
                 }
                 MENU_RELOAD_MODEL => {
                     let controller = app.state::<Arc<AppController>>();

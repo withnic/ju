@@ -38,6 +38,13 @@ pub enum PasteShortcut {
     CmdV,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CopyShortcut {
+    CtrlC,
+    CtrlShiftC,
+    CmdC,
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum LanguageOutputMode {
@@ -120,6 +127,7 @@ pub struct AppConfig {
     pub glossary_path: String,
     pub input_device_name: Option<String>,
     pub hotkey: String,
+    pub quick_register_hotkey: String, // 既定 ""（未設定・無効。修飾キー単体は不可）
     pub trigger_mode: RecordingTriggerMode,
     pub startup_enabled: bool, // 既定 false（Windows スタートアップ登録同期用）
     pub badge_position: BadgePosition, // 既定 BottomRight（6 箇所配置対応）
@@ -164,6 +172,14 @@ pub struct GlossaryTerm {
 pub enum AliasModeTarget {
     Global(String),     // "global"
     Modes(Vec<String>), // ["プログラミング"] or []
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", content = "modes", rename_all = "snake_case")]
+pub enum AliasScope {
+    Global,
+    Modes(Vec<String>),
+    ContextOnly,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
@@ -213,7 +229,7 @@ pub struct StockedUtterance {
 
 データベースは使用せず、アプリデータディレクトリ配下に JSON ファイルを配置する。
 
-1. **`config.json`**: `AppConfig` をシリアライズして保存（バージョンフィールドやスキーマ拡張用フィールドを追加する場合は `#[serde(default)]` で後方互換を維持）。
+1. **`config.json` / `config-onnx.json`**: `AppConfig` をシリアライズして保存（バージョンフィールドやスキーマ拡張用フィールドを追加する場合は `#[serde(default)]` で後方互換を維持）。ONNX 専用ビルド（`onnx-asr` のみ）は `config-onnx.json` を使い、初回未作成時だけ既存の `config.json` から引き継ぐ（`.bin` の `model_path` はクリアし、`model.json` は保持。元の `config.json` は書き換えない）。履歴・モデル・学習データ等は共通のアプリデータディレクトリを共有する。
 2. **`history.json`**: `Vec<TranscriptionRecord>` を新しい順で最大 **20 件** 保持（21 件目以降は末尾を切り詰め）。
 3. **`utterance_log/log.json`** と **`utterance_log/audio/<id>.wav`**: 直近 24 時間の発話ログ（`Vec<UtteranceLogEntry>`、新しい順）と、学習に使える長さの発話の録音（16kHz / モノラル / 16bit PCM の WAV）。期限切れの要素を外したあと、`has_audio` な `id` にない `*.wav` を削除する。「ログを今すぐ消去」と `keep_log` のオフで中身を消す（ストックは消さない）。`log.json` も `id` の形式と重複を検査し、壊れていれば上書きしない（文字起こしと出力は止めない）。
 4. **`training_stock/stock.json`** と **`training_stock/audio/<id>.wav`**: ストックした発話（`Vec<StockedUtterance>`、新しい順）とその音声。ストック時に `utterance_log/audio/` からコピーし、ストックの削除まで残す。`stock.json` の読み込みでは各要素の `id` の形式と重複を検査し、壊れた・不正な `stock.json` は上書きせずエラーにする。読み込み → 変更 → 保存は `TrainingStore` 内の `Mutex` で直列にする（パイプラインのログへの追加と設定画面の操作が同時に起こりうるため。`log.json` も同じロックで扱う）。

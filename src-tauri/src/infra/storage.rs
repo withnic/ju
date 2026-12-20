@@ -1,3 +1,4 @@
+use std::ffi::OsStr;
 use std::fs::OpenOptions;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
@@ -11,7 +12,51 @@ use ju_core::features::config::service::{
 use ju_core::shared::error::{JuError, JuResult};
 
 pub const CONFIG_FILE_NAME: &str = "config.json";
+pub const ONNX_CONFIG_FILE_NAME: &str = "config-onnx.json";
 pub const HISTORY_FILE_NAME: &str = "history.json";
+
+/// Config file name used by the current build flavor (ONNX-only uses `config-onnx.json`).
+pub fn active_config_file_name() -> &'static str {
+    #[cfg(all(feature = "onnx-asr", not(feature = "real-whisper")))]
+    {
+        ONNX_CONFIG_FILE_NAME
+    }
+    #[cfg(not(all(feature = "onnx-asr", not(feature = "real-whisper"))))]
+    {
+        CONFIG_FILE_NAME
+    }
+}
+
+/// Short label identifying the speech-recognition backend compiled into this binary.
+pub fn active_build_variant() -> &'static str {
+    match (cfg!(feature = "real-whisper"), cfg!(feature = "onnx-asr")) {
+        (true, true) if cfg!(feature = "cuda") => "cuda+onnx",
+        (true, true) => "whisper+onnx",
+        (false, true) => "onnx",
+        (true, false) if cfg!(feature = "cuda") => "cuda",
+        (true, false) if cfg!(feature = "metal") => "metal",
+        (true, false) => "whisper",
+        (false, false) => "stub",
+    }
+}
+
+fn is_kanaria_model_path(path: &str) -> bool {
+    Path::new(path.trim()).file_name() == Some(OsStr::new("model.json"))
+}
+
+fn validate_config_file_name(name: &str) -> JuResult<String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.contains(['/', '\\', '\0'])
+    {
+        return Err(JuError::ValidationError(
+            "config_file_name must be a plain file name".to_string(),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
 
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -239,15 +284,25 @@ pub fn atomic_write_bytes(base_dir: &Path, target_path: &Path, data: &[u8]) -> J
     Ok(())
 }
 
-/// Manages local JSON persistence (`config.json` and `history.json`) within a base directory.
+/// Manages local JSON persistence (`config.json` / `config-onnx.json` and `history.json`).
 #[derive(Debug, Clone)]
 pub struct AppStorage {
     base_dir: PathBuf,
+    config_file_name: String,
 }
 
 impl AppStorage {
-    /// Creates an [`AppStorage`] rooted at `base_dir`, creating the directory if missing.
+    /// Creates an [`AppStorage`] using the config file for the compiled build flavor.
     pub fn new(base_dir: impl Into<PathBuf>) -> JuResult<Self> {
+        Self::with_config_file_name(base_dir, active_config_file_name())
+    }
+
+    /// Creates an [`AppStorage`] using an explicit config file name inside `base_dir`.
+    pub fn with_config_file_name(
+        base_dir: impl Into<PathBuf>,
+        config_file_name: impl Into<String>,
+    ) -> JuResult<Self> {
+        let config_file_name = validate_config_file_name(&config_file_name.into())?;
         let raw_dir = base_dir.into();
         let raw_str = raw_dir.to_string_lossy();
         validate_path_lexical(&raw_str, "base_dir")?;
@@ -276,6 +331,7 @@ impl AppStorage {
 
         Ok(Self {
             base_dir: canonical_base,
+            config_file_name,
         })
     }
 
@@ -284,37 +340,64 @@ impl AppStorage {
         &self.base_dir
     }
 
-    /// Loads `config.json` or initializes it with `AppConfig::default()` when absent.
+    /// Returns the config JSON file name managed by this storage.
+    pub fn config_file_name(&self) -> &str {
+        &self.config_file_name
+    }
+
+    fn seed_onnx_config_from_legacy(&self) -> Option<AppConfig> {
+        let validated =
+            validate_existing_file_within_base(&self.base_dir, CONFIG_FILE_NAME, "config_path")
+                .ok()?;
+        let content = std::fs::read_to_string(&validated).ok()?;
+        let mut cfg = parse_config_json(&content).ok()?;
+        if !cfg.model_path.trim().is_empty() && !is_kanaria_model_path(&cfg.model_path) {
+            cfg.model_path.clear();
+        }
+        Some(cfg)
+    }
+
+    /// Loads the active config file, initializing it (or seeding `config-onnx.json` once from
+    /// `config.json`) when absent.
     pub fn load_or_init_config(&self) -> JuResult<AppConfig> {
-        let target = self.base_dir.join(CONFIG_FILE_NAME);
+        let target = self.base_dir.join(&self.config_file_name);
         match std::fs::symlink_metadata(&target) {
             Err(err) if err.kind() == ErrorKind::NotFound => {
-                let default_config = AppConfig::default();
-                self.save_config(&default_config)?;
-                Ok(default_config)
+                let initial_config = if self.config_file_name == ONNX_CONFIG_FILE_NAME {
+                    self.seed_onnx_config_from_legacy().unwrap_or_default()
+                } else {
+                    AppConfig::default()
+                };
+                self.save_config(&initial_config)?;
+                Ok(initial_config)
             }
             Err(err) => Err(JuError::ValidationError(format!(
-                "failed to inspect config.json: {err}"
+                "failed to inspect {}: {err}",
+                self.config_file_name
             ))),
             Ok(_) => {
                 let validated = validate_existing_file_within_base(
                     &self.base_dir,
-                    CONFIG_FILE_NAME,
+                    &self.config_file_name,
                     "config_path",
                 )?;
                 let content = std::fs::read_to_string(&validated).map_err(|err| {
-                    JuError::OutputError(format!("failed to read config.json: {err}"))
+                    JuError::OutputError(format!("failed to read {}: {err}", self.config_file_name))
                 })?;
                 parse_config_json(&content)
             }
         }
     }
 
-    /// Validates and atomically saves `config.json`.
+    /// Validates and atomically saves the active config file.
     pub fn save_config(&self, config: &AppConfig) -> JuResult<()> {
         let mut json = serialize_config_json(config)?;
         json.push('\n');
-        atomic_write_bytes(&self.base_dir, Path::new(CONFIG_FILE_NAME), json.as_bytes())
+        atomic_write_bytes(
+            &self.base_dir,
+            Path::new(&self.config_file_name),
+            json.as_bytes(),
+        )
     }
 
     /// Loads `history.json`, returning an empty list if the file does not exist yet.
@@ -359,5 +442,64 @@ impl AppStorage {
         push_history_record(&mut records, record);
         self.save_history(&records)?;
         Ok(records)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn onnx_config_seeds_from_legacy_config_and_drops_whisper_model_path() {
+        let temp = TempDir::new().expect("tempdir");
+        let legacy = AppStorage::with_config_file_name(temp.path(), CONFIG_FILE_NAME).unwrap();
+        let legacy_cfg = AppConfig {
+            model_path: r"C:\models\ggml-kotoba.bin".to_string(),
+            hotkey: "RightCtrl".to_string(),
+            glossary_path: r"C:\Users\me\.toranomaki\voice-glossary.yaml".to_string(),
+            ..AppConfig::default()
+        };
+        legacy.save_config(&legacy_cfg).expect("save legacy");
+
+        let onnx = AppStorage::with_config_file_name(temp.path(), ONNX_CONFIG_FILE_NAME).unwrap();
+        let seeded = onnx.load_or_init_config().expect("seed onnx config");
+        assert_eq!(seeded.model_path, "");
+        assert_eq!(seeded.hotkey, "RightCtrl");
+        assert_eq!(seeded.glossary_path, legacy_cfg.glossary_path);
+
+        // Legacy config.json must stay untouched.
+        let legacy_after = legacy.load_or_init_config().expect("reload legacy");
+        assert_eq!(legacy_after.model_path, legacy_cfg.model_path);
+    }
+
+    #[test]
+    fn onnx_config_keeps_kanaria_model_json_on_seed_and_stays_isolated() {
+        let temp = TempDir::new().expect("tempdir");
+        let legacy = AppStorage::with_config_file_name(temp.path(), CONFIG_FILE_NAME).unwrap();
+        let legacy_cfg = AppConfig {
+            model_path: r"C:\models\kanaria\model.json".to_string(),
+            hotkey: "Alt+Space".to_string(),
+            ..AppConfig::default()
+        };
+        legacy.save_config(&legacy_cfg).expect("save legacy");
+
+        let onnx = AppStorage::with_config_file_name(temp.path(), ONNX_CONFIG_FILE_NAME).unwrap();
+        let mut seeded = onnx.load_or_init_config().expect("seed onnx config");
+        assert_eq!(seeded.model_path, legacy_cfg.model_path);
+
+        seeded.hotkey = "RightAlt".to_string();
+        onnx.save_config(&seeded).expect("save onnx");
+
+        assert_eq!(onnx.load_or_init_config().unwrap().hotkey, "RightAlt");
+        assert_eq!(legacy.load_or_init_config().unwrap().hotkey, "Alt+Space");
+    }
+
+    #[test]
+    fn rejects_invalid_config_file_names() {
+        let temp = TempDir::new().expect("tempdir");
+        for bad in ["", " ", "..", "sub/config.json", r"sub\config.json"] {
+            assert!(AppStorage::with_config_file_name(temp.path(), bad).is_err());
+        }
     }
 }

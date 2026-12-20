@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use ju_core::features::config::model::{
     AppConfig, LanguageOutputMode, ScreenPoint, TranscriptionRecord,
@@ -8,7 +9,8 @@ use ju_core::features::config::service::{
     resolve_badge_drag_position, validate_config, validate_path_lexical,
 };
 use ju_core::features::glossary::edit::{looks_like_display_name, EditOutcome};
-use ju_core::features::glossary::model::VoiceGlossary;
+use ju_core::features::glossary::model::{AliasScope, VoiceGlossary};
+use ju_core::features::glossary::service::resolve_alias_scope;
 use ju_core::features::routing::model::TargetOs;
 use ju_core::features::training::model::{StockedUtterance, TrainabilityIssue};
 use ju_core::features::training::service::{check_trainable_duration, validate_utterance_id};
@@ -20,8 +22,9 @@ use crate::infra::audio_capture::AudioDeviceInfo;
 use crate::infra::audio_playback::PlaybackFinishCallback;
 use crate::infra::llama_server_install;
 use crate::infra::model_download::{self, ModelPreset};
-use crate::infra::orchestrator::{AppCandidates, AppState, Orchestrator};
-use crate::infra::os_adapter::parse_hotkey_binding;
+use crate::infra::orchestrator::{AppCandidates, AppState, Orchestrator, QuickRegisterContext};
+use crate::infra::os_adapter::{parse_hotkey_binding, validate_quick_register_hotkey};
+use crate::infra::storage::active_build_variant;
 use crate::infra::training_store::AudioSource;
 use crate::infra::whisper_engine::ComputeBackend;
 use crate::presentation::badge::{
@@ -34,15 +37,27 @@ use crate::presentation::tray::sync_language_output_checks;
 /// Tauri event emitted when training audio playback finishes or fails.
 pub const TRAINING_PLAYBACK_ENDED_EVENT: &str = "ju://training-playback-ended";
 
+/// Tauri event emitted when the glossary is updated from the UI or watcher.
+pub const GLOSSARY_UPDATED_EVENT: &str = "ju:glossary-updated";
+
+/// Tauri event emitted to initialize the quick glossary popup with a context.
+pub const QUICK_GLOSSARY_OPEN_EVENT: &str = "ju:quick-glossary-open";
+
+const SELECTION_POLL_ATTEMPTS: usize = 10;
+const SELECTION_POLL_INTERVAL: Duration = Duration::from_millis(15);
+
 /// Payload emitted with [`TRAINING_PLAYBACK_ENDED_EVENT`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct TrainingPlaybackEndedPayload {
     pub error: Option<String>,
 }
 
-/// Hook for re-registering global hotkeys when `AppConfig.hotkey` changes.
+/// Hook for re-registering global hotkeys when `AppConfig` hotkey settings change.
 pub trait HotkeyReloader: Send + Sync {
     fn register_hotkey(&self, spec: &str) -> JuResult<()>;
+    fn register_quick_register_hotkey(&self, _spec: &str) -> JuResult<()> {
+        Ok(())
+    }
 }
 
 /// Hook for reloading, switching, or stopping the watched `voice-glossary.yaml` path.
@@ -84,6 +99,7 @@ pub struct ReloadTranslationModelResult {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppStatus {
     pub app_version: String,
+    pub build_variant: String,
     pub build_commit: Option<String>,
     pub state: AppState,
     pub badge: BadgeViewModel,
@@ -129,12 +145,21 @@ pub struct ExportResultView {
     pub total_duration_ms: u64,
 }
 
+/// One alias paired with its effective replacement scope.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TermAliasView {
+    pub text: String,
+    pub scope: AliasScope,
+}
+
 /// One glossary entry in the dictionary tab (entries sharing a `term` stay separate rows).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TermView {
     pub term: String,
     pub aliases: Vec<String>,
+    pub alias_entries: Vec<TermAliasView>,
     pub context_only: bool,
+    pub note: Option<String>,
 }
 
 /// One app of a glossary mode; `maybe_unmatched` marks names ju may not match on Windows.
@@ -217,6 +242,7 @@ pub struct AppController {
     hotkey_reloader: Option<Arc<dyn HotkeyReloader>>,
     glossary_reloader: Option<Arc<dyn GlossaryReloader>>,
     launched_at_login: bool,
+    quick_register_context: Mutex<QuickRegisterContext>,
 }
 
 impl AppController {
@@ -229,6 +255,7 @@ impl AppController {
             hotkey_reloader: None,
             glossary_reloader: None,
             launched_at_login: false,
+            quick_register_context: Mutex::new(QuickRegisterContext::default()),
         }
     }
 
@@ -296,6 +323,7 @@ impl AppController {
         }
         validate_config(&new_config)?;
         parse_hotkey_binding(&new_config.hotkey)?;
+        validate_quick_register_hotkey(&new_config.quick_register_hotkey)?;
 
         let prev = self.orchestrator.config();
         new_config.badge_drag_position =
@@ -336,6 +364,18 @@ impl AppController {
         if new_config.hotkey != prev.hotkey {
             if let Some(reloader) = &self.hotkey_reloader {
                 if let Err(err) = reloader.register_hotkey(&new_config.hotkey) {
+                    self.orchestrator
+                        .record_error(mask_sensitive_text(&err.to_string(), &self.home_dirs));
+                    return Err(err);
+                }
+            }
+        }
+
+        if new_config.quick_register_hotkey != prev.quick_register_hotkey {
+            if let Some(reloader) = &self.hotkey_reloader {
+                if let Err(err) =
+                    reloader.register_quick_register_hotkey(&new_config.quick_register_hotkey)
+                {
                     self.orchestrator
                         .record_error(mask_sensitive_text(&err.to_string(), &self.home_dirs));
                     return Err(err);
@@ -646,10 +686,22 @@ impl AppController {
             .glossary()
             .terms
             .into_iter()
-            .map(|t| TermView {
-                term: t.term,
-                aliases: t.aliases,
-                context_only: t.context_only,
+            .map(|t| {
+                let alias_entries = t
+                    .aliases
+                    .iter()
+                    .map(|alias| TermAliasView {
+                        text: alias.clone(),
+                        scope: resolve_alias_scope(&t, alias),
+                    })
+                    .collect();
+                TermView {
+                    term: t.term,
+                    aliases: t.aliases,
+                    alias_entries,
+                    context_only: t.context_only,
+                    note: t.note,
+                }
             })
             .collect()
     }
@@ -702,6 +754,22 @@ impl AppController {
         context_only: bool,
         note: &str,
     ) -> JuResult<EditResultView> {
+        let scope = if context_only {
+            AliasScope::ContextOnly
+        } else {
+            AliasScope::Global
+        };
+        self.add_glossary_term_with_scope(term, aliases, &scope, note)
+    }
+
+    /// Adds a term, or new aliases to an existing term, with an explicit [`AliasScope`].
+    pub fn add_glossary_term_with_scope(
+        &self,
+        term: &str,
+        aliases: &[String],
+        scope: &AliasScope,
+        note: &str,
+    ) -> JuResult<EditResultView> {
         require_non_empty(term, "表記")?;
         if aliases.is_empty() {
             return Err(JuError::ValidationError(
@@ -712,8 +780,44 @@ impl AppController {
             require_non_empty(alias, "別名")?;
         }
         self.orchestrator
-            .add_glossary_term(term, aliases, context_only, note)
+            .add_glossary_term_with_scope(term, aliases, scope, note)
             .map(EditResultView::from)
+    }
+
+    /// Captures selection or clipboard context for quick registration and stores it.
+    pub fn prepare_quick_register(&self, from_selection: bool) -> QuickRegisterContext {
+        self.prepare_quick_register_with_polling(
+            from_selection,
+            SELECTION_POLL_ATTEMPTS,
+            SELECTION_POLL_INTERVAL,
+        )
+    }
+
+    /// Captures quick-register context with caller-specified polling (for deterministic tests).
+    pub fn prepare_quick_register_with_polling(
+        &self,
+        from_selection: bool,
+        poll_attempts: usize,
+        poll_interval: Duration,
+    ) -> QuickRegisterContext {
+        let context = self.orchestrator.capture_quick_register_context(
+            from_selection,
+            poll_attempts,
+            poll_interval,
+        );
+        match self.quick_register_context.lock() {
+            Ok(mut guard) => *guard = context.clone(),
+            Err(poisoned) => *poisoned.into_inner() = context.clone(),
+        }
+        context
+    }
+
+    /// Returns the most recently prepared quick-register context.
+    pub fn get_quick_register_context(&self) -> QuickRegisterContext {
+        match self.quick_register_context.lock() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
     }
 
     /// Removes every entry of `term`.
@@ -854,6 +958,8 @@ impl AppController {
             .unwrap_or_else(|| "none".to_string());
         [
             format!("app_version: {}", env!("CARGO_PKG_VERSION")),
+            format!("build_variant: {}", status.build_variant),
+            format!("config_file: {}", self.orchestrator.config_file_name()),
             format!("target_os: {}", status.target_os),
             format!("state: {}", status.badge.kind),
             format!("accessibility: {accessibility_str}"),
@@ -935,6 +1041,7 @@ impl AppController {
 
         AppStatus {
             app_version: env!("CARGO_PKG_VERSION").to_owned(),
+            build_variant: active_build_variant().to_owned(),
             build_commit: option_env!("JU_BUILD_COMMIT").map(str::to_owned),
             state,
             badge,
@@ -1134,78 +1241,112 @@ pub fn check_glossary_aliases(
 
 #[tauri::command]
 pub fn add_glossary_term(
+    app: AppHandle,
     controller: State<'_, Arc<AppController>>,
     term: String,
     aliases: Vec<String>,
     context_only: bool,
     note: String,
+    scope: Option<AliasScope>,
 ) -> Result<EditResultView, String> {
-    controller
-        .add_glossary_term(&term, &aliases, context_only, &note)
-        .map_err(|err| map_cmd_err(err, controller.home_dirs()))
+    let resolved_scope = scope.unwrap_or(if context_only {
+        AliasScope::ContextOnly
+    } else {
+        AliasScope::Global
+    });
+    let res = controller
+        .add_glossary_term_with_scope(&term, &aliases, &resolved_scope, &note)
+        .map_err(|err| map_cmd_err(err, controller.home_dirs()))?;
+    let _ = app.emit(GLOSSARY_UPDATED_EVENT, ());
+    Ok(res)
+}
+
+#[tauri::command]
+pub fn get_quick_register_context(
+    controller: State<'_, Arc<AppController>>,
+) -> QuickRegisterContext {
+    controller.get_quick_register_context()
 }
 
 #[tauri::command]
 pub fn remove_glossary_term(
+    app: AppHandle,
     controller: State<'_, Arc<AppController>>,
     term: String,
 ) -> Result<EditResultView, String> {
-    controller
+    let res = controller
         .remove_glossary_term(&term)
-        .map_err(|err| map_cmd_err(err, controller.home_dirs()))
+        .map_err(|err| map_cmd_err(err, controller.home_dirs()))?;
+    let _ = app.emit(GLOSSARY_UPDATED_EVENT, ());
+    Ok(res)
 }
 
 #[tauri::command]
 pub fn remove_glossary_alias(
+    app: AppHandle,
     controller: State<'_, Arc<AppController>>,
     term: String,
     alias: String,
 ) -> Result<EditResultView, String> {
-    controller
+    let res = controller
         .remove_glossary_alias(&term, &alias)
-        .map_err(|err| map_cmd_err(err, controller.home_dirs()))
+        .map_err(|err| map_cmd_err(err, controller.home_dirs()))?;
+    let _ = app.emit(GLOSSARY_UPDATED_EVENT, ());
+    Ok(res)
 }
 
 #[tauri::command]
 pub fn add_glossary_mode(
+    app: AppHandle,
     controller: State<'_, Arc<AppController>>,
     name: String,
 ) -> Result<EditResultView, String> {
-    controller
+    let res = controller
         .add_glossary_mode(&name)
-        .map_err(|err| map_cmd_err(err, controller.home_dirs()))
+        .map_err(|err| map_cmd_err(err, controller.home_dirs()))?;
+    let _ = app.emit(GLOSSARY_UPDATED_EVENT, ());
+    Ok(res)
 }
 
 #[tauri::command]
 pub fn remove_glossary_mode(
+    app: AppHandle,
     controller: State<'_, Arc<AppController>>,
     name: String,
 ) -> Result<EditResultView, String> {
-    controller
+    let res = controller
         .remove_glossary_mode(&name)
-        .map_err(|err| map_cmd_err(err, controller.home_dirs()))
+        .map_err(|err| map_cmd_err(err, controller.home_dirs()))?;
+    let _ = app.emit(GLOSSARY_UPDATED_EVENT, ());
+    Ok(res)
 }
 
 #[tauri::command]
 pub fn add_app_to_mode(
+    app_handle: AppHandle,
     controller: State<'_, Arc<AppController>>,
     mode: String,
     app: String,
 ) -> Result<EditResultView, String> {
-    controller
+    let res = controller
         .add_app_to_mode(&mode, &app)
-        .map_err(|err| map_cmd_err(err, controller.home_dirs()))
+        .map_err(|err| map_cmd_err(err, controller.home_dirs()))?;
+    let _ = app_handle.emit(GLOSSARY_UPDATED_EVENT, ());
+    Ok(res)
 }
 
 #[tauri::command]
 pub fn remove_app_from_mode(
+    app_handle: AppHandle,
     controller: State<'_, Arc<AppController>>,
     mode: String,
     app: String,
 ) -> Result<EditResultView, String> {
-    controller
+    let res = controller
         .remove_app_from_mode(&mode, &app)
-        .map_err(|err| map_cmd_err(err, controller.home_dirs()))
+        .map_err(|err| map_cmd_err(err, controller.home_dirs()))?;
+    let _ = app_handle.emit(GLOSSARY_UPDATED_EVENT, ());
+    Ok(res)
 }
 
 #[tauri::command]

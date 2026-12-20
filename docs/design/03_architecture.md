@@ -8,7 +8,7 @@
 * **言語 / ランタイム**: Rust 2021 Edition（rustc 1.82+）、Windows 11 / macOS 対応シングルバイナリ常駐
 * **フレームワーク / UI**: Tauri v2 + Vanilla HTML/CSS/JS + `tray-icon`（Node.js ビルド依存なし）
 * **推論エンジン（文字起こし）**: `whisper-rs`（whisper.cpp バインディング。Windows CUDA / macOS Metal / CPU 自動切替。任意 Cargo feature `real-whisper`〔既定オフ、サブ feature に `cuda` / `metal`〕とし、既定ビルド・テストは `cmake`/`libclang`/実モデルなしで完走する）
-  * 任意 Cargo feature `onnx-asr` は、sherpa-onnx 経由の Kanaria v1.0 INT8 を追加する。設定のモデルパスが公式モデル一式の `model.json` を指す場合に CPU 認識を選び、結果は Whisper と同じ後処理に渡す。ネイティブライブラリに渡すモデルは、公式ファイルのサイズと SHA-256 を読み込み時に検証する。
+  * 任意 Cargo feature `onnx-asr` は、sherpa-onnx 経由の Kanaria v1.0 INT8 を追加する。設定のモデルパスが公式モデル一式の `model.json` を指す場合に CPU 認識を選び、結果は Whisper と同じ後処理に渡す。ネイティブライブラリに渡すモデルは、公式ファイルのサイズと SHA-256 を読み込み時に検証する。ONNX 専用ビルドは設定ファイルに `config-onnx.json` を使用して Whisper/CUDA ビルドの `config.json` と分離し、ローカルのポータブルビルドも `build-windows-portable-onnx.bat`（`dist/ju-onnx.exe`, `target/onnx`）と `build-windows-portable-cuda.bat`（`dist/ju-cuda.exe`, `target`）に分けている。
   * 文字起こしの推論には「30 秒 + 録音時間」の期限を設ける。期限を過ぎると whisper.cpp の中断コールバックで推論を止め、入力を再試行できるエラー状態に移る。
   * Whisper は選択中のモデルを常駐させ、推論中は作業領域も確保する。デバイス設定の既定は「自動」。Windows の CUDA ビルドは、Compute Capability 7.0 以上でモデルのファイルサイズと推論用の 1 GiB を収められる GPU のうち、空き VRAM が最多のデバイスを選ぶ。条件を満たす GPU がない場合や初期化に失敗した場合は CPU を使用する。「CPU」設定では、CPU でモデルを読み込む。
 * **翻訳エンジン（テキスト翻訳）**: `pfnet/plamo-3-translate-0.8b`（GGUF 版 `pfnet/plamo-3-translate-0.8b-GGUF`）。`ju` が裏でローカル `llama-server` 子プロセスを自動起動・管理し、OpenAI 互換 Chat API（`chat_template_kwargs.target_lang`）経由で翻訳する。トレイト抽象化（`TranslationEngine` / `MockTranslationEngine`）により既定 `cargo test` は実バイナリ・実モデルなしで完走する。
@@ -45,7 +45,7 @@ src-tauri/src/                   # 【本体クレート】
 ├── presentation/                # 【1層目 Presentation】薄い入出力アダプタ
 │   ├── mod.rs
 │   ├── commands.rs              # Tauri invoke コマンド（入力検証 → Core/Orchestrator 呼び出し → DTO 返却）
-│   ├── tray.rs                  # トレイアイコン・常駐メニュー（設定/モデル再読込/翻訳モデル再読込/出力言語切替/履歴/終了）
+│   ├── tray.rs                  # トレイアイコン・常駐メニュー（設定/単語を登録…/モデル再読込/翻訳モデル再読込/出力言語切替/履歴/終了）
 │   └── badge.rs                 # 非フォーカス最前面状態バッジウィンドウ制御（6 箇所配置計算・ドラッグ位置の保存対応）
 └── infra/                       # 【3層目 Infra】OS・I/O・外部接続・オーケストレーション
     ├── mod.rs
@@ -63,6 +63,7 @@ src-tauri/src/                   # 【本体クレート】
 ui/                              # 【1層目 Presentation UI】Vanilla HTML/CSS/JS（ビルド不要）
 ├── index.html                   # 設定画面（マイク/GGUF/ホットキー/モード別設定/辞書の語の追加とモードのアプリ/履歴20件/学習データ/診断ログ）
 ├── badge.html                   # 非フォーカス状態バッジ画面
+├── quick-glossary.html          # クイック単語登録ポップアップ（選択範囲/クリップボード取り込み・適用先選択）
 ├── app.js
 └── styles.css
 ```

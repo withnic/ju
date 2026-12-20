@@ -5,7 +5,7 @@ use std::time::Duration;
 use global_hotkey::hotkey::HotKey;
 use global_hotkey::{GlobalHotKeyManager, HotKeyState};
 use ju_core::features::config::model::{PasteShortcut, RecordingTriggerMode};
-use ju_core::features::routing::model::TargetOs;
+use ju_core::features::routing::model::{CopyShortcut, TargetOs};
 use ju_core::shared::error::{JuError, JuResult};
 
 /// Schedules a delayed task such as clipboard restoration after pasting.
@@ -144,6 +144,17 @@ pub trait OsAdapter: Send + Sync {
     /// Sends the resolved paste keyboard shortcut to the foreground window.
     fn send_paste_shortcut(&self, shortcut: &PasteShortcut) -> JuResult<()>;
 
+    /// Sends the resolved copy keyboard shortcut to the foreground window.
+    fn send_copy_shortcut(&self, shortcut: &CopyShortcut) -> JuResult<()>;
+
+    /// Returns the OS clipboard change counter when available.
+    fn clipboard_sequence_number(&self) -> Option<u32> {
+        None
+    }
+
+    /// Waits briefly until held modifier keys are released before simulating copy.
+    fn wait_for_modifiers_released(&self, _timeout: Duration) {}
+
     /// Registers or unregisters application auto-start at user login.
     fn set_startup_enabled(&self, enabled: bool, exe_path: &Path) -> JuResult<()>;
 }
@@ -208,6 +219,109 @@ pub fn paste_with_optional_restore(
         }
     }
 
+    Ok(())
+}
+
+/// Copies the active selection, waits for a clipboard update, and optionally restores prior contents.
+pub fn capture_selection_with_restore(
+    os: &dyn OsAdapter,
+    shortcut: &CopyShortcut,
+    restore_clipboard: bool,
+    poll_attempts: usize,
+    poll_interval: Duration,
+) -> JuResult<Option<String>> {
+    os.check_accessibility_permission()?;
+
+    let previous_clipboard = os.get_clipboard_text().ok().flatten();
+    let seq_before = os.clipboard_sequence_number();
+
+    os.send_copy_shortcut(shortcut)?;
+
+    let changed = if let Some(before) = seq_before {
+        let mut updated = false;
+        let attempts = poll_attempts.max(1);
+        for _ in 0..attempts {
+            if os.clipboard_sequence_number() != Some(before) {
+                updated = true;
+                break;
+            }
+            if !poll_interval.is_zero() {
+                std::thread::sleep(poll_interval);
+            }
+        }
+        updated
+    } else {
+        if !poll_interval.is_zero() {
+            std::thread::sleep(poll_interval);
+        }
+        os.get_clipboard_text().ok().flatten() != previous_clipboard
+    };
+
+    if !changed {
+        return Ok(None);
+    }
+
+    let copied = os.get_clipboard_text().ok().flatten();
+    if restore_clipboard {
+        if let Some(previous) = previous_clipboard {
+            let _ = os.set_clipboard_text(&previous);
+        }
+    }
+    Ok(copied)
+}
+
+fn send_chord_shortcut(ch: char, ctrl: bool, shift: bool, meta: bool, label: &str) -> JuResult<()> {
+    use enigo::{Direction, Enigo, Key, Keyboard, Settings};
+
+    let mut enigo = Enigo::new(&Settings::default()).map_err(|err| {
+        JuError::OutputError(format!("failed to initialize keyboard simulator: {err}"))
+    })?;
+    let map_err = |err: enigo::InputError| {
+        JuError::OutputError(format!("failed to send {label} shortcut: {err}"))
+    };
+
+    if ctrl {
+        enigo.key(Key::Control, Direction::Press).map_err(map_err)?;
+    }
+    if meta {
+        if let Err(err) = enigo.key(Key::Meta, Direction::Press) {
+            if ctrl {
+                let _ = enigo.key(Key::Control, Direction::Release);
+            }
+            return Err(map_err(err));
+        }
+    }
+    if shift {
+        if let Err(err) = enigo.key(Key::Shift, Direction::Press) {
+            if meta {
+                let _ = enigo.key(Key::Meta, Direction::Release);
+            }
+            if ctrl {
+                let _ = enigo.key(Key::Control, Direction::Release);
+            }
+            return Err(map_err(err));
+        }
+    }
+    let res = enigo.key(Key::Unicode(ch), Direction::Click);
+    let rel_shift = if shift {
+        enigo.key(Key::Shift, Direction::Release)
+    } else {
+        Ok(())
+    };
+    let rel_meta = if meta {
+        enigo.key(Key::Meta, Direction::Release)
+    } else {
+        Ok(())
+    };
+    let rel_ctrl = if ctrl {
+        enigo.key(Key::Control, Direction::Release)
+    } else {
+        Ok(())
+    };
+    res.map_err(map_err)?;
+    rel_shift.map_err(map_err)?;
+    rel_meta.map_err(map_err)?;
+    rel_ctrl.map_err(map_err)?;
     Ok(())
 }
 
@@ -522,47 +636,63 @@ impl OsAdapter for NativeOsAdapter {
     }
 
     fn send_paste_shortcut(&self, shortcut: &PasteShortcut) -> JuResult<()> {
-        use enigo::{Direction, Enigo, Key, Keyboard, Settings};
-
-        let mut enigo = Enigo::new(&Settings::default()).map_err(|err| {
-            JuError::OutputError(format!("failed to initialize keyboard simulator: {err}"))
-        })?;
-
-        let map_err = |err: enigo::InputError| {
-            JuError::OutputError(format!("failed to send paste shortcut: {err}"))
+        let ch = 'v';
+        let (ctrl, shift, meta) = match shortcut {
+            PasteShortcut::CtrlV => (true, false, false),
+            PasteShortcut::CtrlShiftV => (true, true, false),
+            PasteShortcut::CmdV => (false, false, true),
         };
+        send_chord_shortcut(ch, ctrl, shift, meta, "paste")
+    }
 
-        match shortcut {
-            PasteShortcut::CtrlV => {
-                enigo.key(Key::Control, Direction::Press).map_err(map_err)?;
-                let res = enigo.key(Key::Unicode('v'), Direction::Click);
-                let rel = enigo.key(Key::Control, Direction::Release);
-                res.map_err(map_err)?;
-                rel.map_err(map_err)?;
-            }
-            PasteShortcut::CtrlShiftV => {
-                enigo.key(Key::Control, Direction::Press).map_err(map_err)?;
-                if let Err(err) = enigo.key(Key::Shift, Direction::Press) {
-                    let _ = enigo.key(Key::Control, Direction::Release);
-                    return Err(map_err(err));
+    fn send_copy_shortcut(&self, shortcut: &CopyShortcut) -> JuResult<()> {
+        let ch = 'c';
+        let (ctrl, shift, meta) = match shortcut {
+            CopyShortcut::CtrlC => (true, false, false),
+            CopyShortcut::CtrlShiftC => (true, true, false),
+            CopyShortcut::CmdC => (false, false, true),
+        };
+        send_chord_shortcut(ch, ctrl, shift, meta, "copy")
+    }
+
+    fn clipboard_sequence_number(&self) -> Option<u32> {
+        #[cfg(target_os = "windows")]
+        {
+            // SAFETY: GetClipboardSequenceNumber takes no pointers and is thread-safe.
+            Some(unsafe { windows::Win32::System::DataExchange::GetClipboardSequenceNumber() })
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            None
+        }
+    }
+
+    fn wait_for_modifiers_released(&self, timeout: Duration) {
+        #[cfg(target_os = "windows")]
+        {
+            use std::time::Instant;
+            use windows::Win32::UI::Input::KeyboardAndMouse::{
+                GetAsyncKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+            };
+
+            const MOD_VKS: [u16; 5] = [VK_CONTROL.0, VK_MENU.0, VK_SHIFT.0, VK_LWIN.0, VK_RWIN.0];
+            let deadline = Instant::now() + timeout;
+            while Instant::now() < deadline {
+                // SAFETY: GetAsyncKeyState queries virtual key state without pointers.
+                let any_down = MOD_VKS.iter().any(|&vk| {
+                    let state = unsafe { GetAsyncKeyState(i32::from(vk)) };
+                    (state as u16) & 0x8000 != 0
+                });
+                if !any_down {
+                    break;
                 }
-                let res = enigo.key(Key::Unicode('v'), Direction::Click);
-                let rel_shift = enigo.key(Key::Shift, Direction::Release);
-                let rel_ctrl = enigo.key(Key::Control, Direction::Release);
-                res.map_err(map_err)?;
-                rel_shift.map_err(map_err)?;
-                rel_ctrl.map_err(map_err)?;
-            }
-            PasteShortcut::CmdV => {
-                enigo.key(Key::Meta, Direction::Press).map_err(map_err)?;
-                let res = enigo.key(Key::Unicode('v'), Direction::Click);
-                let rel = enigo.key(Key::Meta, Direction::Release);
-                res.map_err(map_err)?;
-                rel.map_err(map_err)?;
+                std::thread::sleep(Duration::from_millis(15));
             }
         }
-
-        Ok(())
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = timeout;
+        }
     }
 
     fn set_startup_enabled(&self, enabled: bool, exe_path: &Path) -> JuResult<()> {
@@ -764,6 +894,21 @@ pub fn parse_hotkey_binding(spec: &str) -> JuResult<ParsedHotkey> {
     }
 
     parse_hotkey_spec(trimmed).map(ParsedHotkey::Standard)
+}
+
+/// Validates an optional quick-register hotkey (`""` disables it; modifier-only keys are rejected).
+pub fn validate_quick_register_hotkey(spec: &str) -> JuResult<Option<HotKey>> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if parse_modifier_only_hotkey(trimmed).is_some() {
+        return Err(JuError::ValidationError(
+            "単語登録ホットキーには修飾キーとの組み合わせ（例: Ctrl+Alt+G）を指定してください"
+                .to_string(),
+        ));
+    }
+    parse_hotkey_spec(trimmed).map(Some)
 }
 
 /// Parses a human-readable hotkey specification (e.g. `"Alt+Space"`, `"Ctrl+Alt+J"`).
@@ -975,11 +1120,11 @@ mod win_modifier_hook {
 /// Callback invoked when a modifier-only hotkey is pressed or released.
 pub type ModifierHotkeyCallback = Arc<dyn Fn(HotkeyKeyEvent) + Send + Sync>;
 
-/// Manages registration of a single active global hotkey via `global-hotkey`
-/// or a Windows low-level modifier hook when a single modifier key is configured.
+/// Manages registration of the recording hotkey and optional quick-register hotkey.
 pub struct GlobalHotkeyRegistrar {
     manager: GlobalHotKeyManager,
     registered: Option<HotKey>,
+    quick_register: Option<HotKey>,
     modifier_callback: Option<ModifierHotkeyCallback>,
     #[cfg(target_os = "windows")]
     modifier_hook: Option<win_modifier_hook::ModifierHookHandle>,
@@ -994,6 +1139,7 @@ impl GlobalHotkeyRegistrar {
         Ok(Self {
             manager,
             registered: None,
+            quick_register: None,
             modifier_callback: None,
             #[cfg(target_os = "windows")]
             modifier_hook: None,
@@ -1007,7 +1153,8 @@ impl GlobalHotkeyRegistrar {
     }
 
     /// Registers `spec` as the active global hotkey, unregistering any previous binding.
-    pub fn register(&mut self, spec: &str) -> JuResult<u32> {
+    /// Returns `Some(id)` for standard hotkeys and `None` for modifier-only hooks.
+    pub fn register(&mut self, spec: &str) -> JuResult<Option<u32>> {
         let parsed = parse_hotkey_binding(spec)?;
         self.unregister()?;
         match parsed {
@@ -1016,7 +1163,7 @@ impl GlobalHotkeyRegistrar {
                     JuError::OutputError(format!("failed to register hotkey '{spec}': {err}"))
                 })?;
                 self.registered = Some(hotkey);
-                Ok(hotkey.id())
+                Ok(Some(hotkey.id()))
             }
             ParsedHotkey::ModifierOnly(modifier) => {
                 #[cfg(target_os = "windows")]
@@ -1028,7 +1175,7 @@ impl GlobalHotkeyRegistrar {
                     })?;
                     let handle = win_modifier_hook::ModifierHookHandle::start(modifier, callback)?;
                     self.modifier_hook = Some(handle);
-                    Ok(0)
+                    Ok(None)
                 }
                 #[cfg(not(target_os = "windows"))]
                 {
@@ -1054,11 +1201,40 @@ impl GlobalHotkeyRegistrar {
         }
         Ok(())
     }
+
+    /// Registers `spec` as the quick-register hotkey (empty string disables it).
+    pub fn register_quick_register(&mut self, spec: &str) -> JuResult<Option<u32>> {
+        let parsed = validate_quick_register_hotkey(spec)?;
+        self.unregister_quick_register()?;
+        let Some(hotkey) = parsed else {
+            return Ok(None);
+        };
+        self.manager.register(hotkey).map_err(|err| {
+            JuError::OutputError(format!(
+                "単語クイック登録ホットキー '{spec}' を登録できませんでした（他のアプリと競合している可能性があります）: {err}"
+            ))
+        })?;
+        self.quick_register = Some(hotkey);
+        Ok(Some(hotkey.id()))
+    }
+
+    /// Unregisters the quick-register hotkey, if any.
+    pub fn unregister_quick_register(&mut self) -> JuResult<()> {
+        if let Some(prev) = self.quick_register.take() {
+            self.manager.unregister(prev).map_err(|err| {
+                JuError::OutputError(format!(
+                    "failed to unregister previous quick-register hotkey: {err}"
+                ))
+            })?;
+        }
+        Ok(())
+    }
 }
 
 impl Drop for GlobalHotkeyRegistrar {
     fn drop(&mut self) {
         let _ = self.unregister();
+        let _ = self.unregister_quick_register();
     }
 }
 
@@ -1068,7 +1244,10 @@ pub struct MockOsAdapter {
     active_app: Mutex<String>,
     accessibility_granted: Mutex<bool>,
     clipboard: Mutex<Option<String>>,
+    clipboard_seq: Mutex<u32>,
+    mock_selection: Mutex<Option<String>>,
     sent_shortcuts: Mutex<Vec<PasteShortcut>>,
+    sent_copy_shortcuts: Mutex<Vec<CopyShortcut>>,
     startup_calls: Mutex<Vec<(bool, String)>>,
     fail_on_active_app: Mutex<Option<String>>,
     window_apps: Mutex<Vec<String>>,
@@ -1082,10 +1261,29 @@ impl MockOsAdapter {
             active_app: Mutex::new(active_app.into()),
             accessibility_granted: Mutex::new(true),
             clipboard: Mutex::new(None),
+            clipboard_seq: Mutex::new(0),
+            mock_selection: Mutex::new(None),
             sent_shortcuts: Mutex::new(Vec::new()),
+            sent_copy_shortcuts: Mutex::new(Vec::new()),
             startup_calls: Mutex::new(Vec::new()),
             fail_on_active_app: Mutex::new(None),
             window_apps: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Sets the simulated active selection copied when `send_copy_shortcut` is invoked.
+    pub fn set_mock_selection(&self, text: Option<String>) {
+        match self.mock_selection.lock() {
+            Ok(mut guard) => *guard = text,
+            Err(poisoned) => *poisoned.into_inner() = text,
+        }
+    }
+
+    /// Returns all copy shortcuts recorded so far.
+    pub fn sent_copy_shortcuts(&self) -> Vec<CopyShortcut> {
+        match self.sent_copy_shortcuts.lock() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
         }
     }
 
@@ -1212,13 +1410,42 @@ impl OsAdapter for MockOsAdapter {
             Ok(mut guard) => *guard = Some(text.to_string()),
             Err(poisoned) => *poisoned.into_inner() = Some(text.to_string()),
         }
+        match self.clipboard_seq.lock() {
+            Ok(mut seq) => *seq = seq.wrapping_add(1),
+            Err(poisoned) => {
+                let mut seq = poisoned.into_inner();
+                *seq = seq.wrapping_add(1);
+            }
+        }
         Ok(())
+    }
+
+    fn clipboard_sequence_number(&self) -> Option<u32> {
+        Some(match self.clipboard_seq.lock() {
+            Ok(seq) => *seq,
+            Err(poisoned) => *poisoned.into_inner(),
+        })
     }
 
     fn send_paste_shortcut(&self, shortcut: &PasteShortcut) -> JuResult<()> {
         match self.sent_shortcuts.lock() {
             Ok(mut guard) => guard.push(shortcut.clone()),
             Err(poisoned) => poisoned.into_inner().push(shortcut.clone()),
+        }
+        Ok(())
+    }
+
+    fn send_copy_shortcut(&self, shortcut: &CopyShortcut) -> JuResult<()> {
+        match self.sent_copy_shortcuts.lock() {
+            Ok(mut guard) => guard.push(shortcut.clone()),
+            Err(poisoned) => poisoned.into_inner().push(shortcut.clone()),
+        }
+        let selected = match self.mock_selection.lock() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        };
+        if let Some(sel) = selected {
+            self.set_clipboard_text(&sel)?;
         }
         Ok(())
     }

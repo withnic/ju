@@ -11,6 +11,14 @@ pub enum TargetOs {
     Other,
 }
 
+/// Keyboard shortcut emitted when copying selected text from the active window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CopyShortcut {
+    CtrlC,
+    CtrlShiftC,
+    CmdC,
+}
+
 /// JSON payload posted to configured local/external HTTP endpoints.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct EndpointPayload {

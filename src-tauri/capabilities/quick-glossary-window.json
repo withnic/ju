@@ -1,0 +1,14 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "quick-glossary-window",
+  "description": "Lets the quick glossary popup show, center, focus, and hide itself",
+  "windows": [
+    "quick-glossary"
+  ],
+  "permissions": [
+    "core:window:allow-hide",
+    "core:window:allow-show",
+    "core:window:allow-set-focus",
+    "core:window:allow-center"
+  ]
+}

@@ -88,6 +88,15 @@
                 <option value="toggle">Toggle (押下切替)</option>
               </select>
             </label>
+            <label class="field field--full">
+              <span>単語クイック登録ホットキー</span>
+              <div class="row">
+                <input id="quick-hotkey-input" type="text" readonly value="" placeholder="未設定（クリックしてキーを記録）" />
+                <button id="record-quick-hotkey-btn" type="button" class="btn">キーを記録</button>
+                <button id="clear-quick-hotkey-btn" type="button" class="btn btn--secondary">解除</button>
+              </div>
+              <p class="hint">任意設定です。テキストを選択して押すと単語登録画面を開きます（修飾キーとの組み合わせが必要・Esc でキャンセル）。未設定でもトレイメニュー「単語を登録…」から使えます。</p>
+            </label>
             <label class="field">
               <span>最小発話時間 (ms: 50〜10000)</span>
               <input id="min-duration-ms" type="number" min="50" max="10000" step="10" value="250" />
@@ -244,6 +253,21 @@
         </div>
 
         <div class="card">
+          <h2>単語クイック登録ホットキー</h2>
+          <div class="form-grid">
+            <label class="field">
+              <span>選択範囲を単語登録するショートカットキー（任意）</span>
+              <div class="row">
+                <input id="glossary-quick-hotkey-input" type="text" readonly value="" placeholder="未設定（クリックしてキーを記録）" />
+                <button id="record-glossary-quick-hotkey-btn" type="button" class="btn">キーを記録</button>
+                <button id="clear-glossary-quick-hotkey-btn" type="button" class="btn btn--secondary">解除</button>
+              </div>
+              <p class="hint">テキストを選択して押すと、選択範囲を取り込んで単語登録画面を開きます（修飾キーとの組み合わせが必要・Esc でキャンセル）。他のアプリと競合する場合は別のキーに変えるか「解除」してください。未設定でもトレイメニュー「単語を登録…」から使えます。</p>
+            </label>
+          </div>
+        </div>
+
+        <div class="card">
           <h2>語を追加</h2>
           <div class="form-grid">
             <label class="field">
@@ -254,10 +278,27 @@
               <span>別名（誤認識。1 行に 1 つ）</span>
               <textarea id="glossary-new-aliases" rows="3"></textarea>
             </label>
-            <label class="field checkbox-field">
-              <input id="glossary-new-context-only" type="checkbox" />
-              <span>文脈でのみ読み替える（自動で置き換えない）</span>
-            </label>
+            <fieldset class="scope-box">
+              <legend>適用先</legend>
+              <div class="scope-radios">
+                <label class="scope-radio">
+                  <input type="radio" name="glossary-new-scope" value="global" checked />
+                  <span>全アプリ</span>
+                </label>
+                <label class="scope-radio">
+                  <input type="radio" name="glossary-new-scope" value="modes" />
+                  <span>特定のモード</span>
+                </label>
+                <label class="scope-radio">
+                  <input type="radio" name="glossary-new-scope" value="context_only" />
+                  <span>文脈のみ（自動で置き換えない）</span>
+                </label>
+              </div>
+              <div id="glossary-new-modes-panel" class="modes-panel" hidden>
+                <div id="glossary-new-modes-list" class="modes-list"></div>
+                <p id="glossary-new-modes-empty" class="hint" hidden>辞書にモードがまだありません。</p>
+              </div>
+            </fieldset>
             <label class="field">
               <span>メモ（任意）</span>
               <input id="glossary-new-note" type="text" maxlength="500" />
@@ -271,9 +312,19 @@
         </div>
 
         <div class="card">
-          <h2>語の一覧</h2>
+          <div class="section-header">
+            <h2>語の一覧</h2>
+            <span id="glossary-term-count" class="hint">0 件</span>
+          </div>
           <div class="form-grid">
-            <input id="glossary-term-search" type="search" placeholder="表記・別名に含まれる文字で絞り込む" />
+            <div class="row glossary-filter-row">
+              <input id="glossary-term-search" type="search" placeholder="表記・別名・メモに含まれる文字で絞り込む" />
+              <select id="glossary-scope-filter" aria-label="適用先で絞り込む">
+                <option value="all">すべて</option>
+                <option value="global">全アプリ</option>
+                <option value="context_only">文脈のみ</option>
+              </select>
+            </div>
             <div id="glossary-term-list" class="glossary-list"></div>
           </div>
         </div>
@@ -352,7 +403,8 @@
             <h2>モード別ルール (ModeBehavior)</h2>
             <button id="add-mode-btn" type="button" class="btn btn--secondary">+ ルール追加</button>
           </div>
-          <p class="hint">voice-glossary.yaml の app_modes で解決されたモードごとに動作を上書きします。</p>
+          <p class="hint">voice-glossary.yaml の app_modes / hex_modes で解決されたモードごとに動作を上書きします。実際にどのモードが一致したかは「履歴」タブの各行で確認できます（Kanaria 利用時は <code>initial_prompt</code> は効きません）。</p>
+          <datalist id="glossary-mode-names"></datalist>
           <div id="mode-behaviors-list" class="stack"></div>
         </div>
       </section>

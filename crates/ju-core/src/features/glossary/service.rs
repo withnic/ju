@@ -1,6 +1,6 @@
 use std::cmp::Reverse;
 
-use crate::features::glossary::model::{AliasModeTarget, GlossaryTerm, VoiceGlossary};
+use crate::features::glossary::model::{AliasModeTarget, AliasScope, GlossaryTerm, VoiceGlossary};
 use crate::shared::error::{JuError, JuResult};
 
 /// Parses a `voice-glossary.yaml` document into [`VoiceGlossary`].
@@ -44,13 +44,46 @@ pub fn resolve_mode(glossary: &VoiceGlossary, active_app: &str) -> Option<String
     None
 }
 
-fn is_alias_applicable(term: &GlossaryTerm, alias: &str, matched_mode: Option<&str>) -> bool {
+/// Resolves the effective replacement scope for a single alias of `term`.
+pub fn resolve_alias_scope(term: &GlossaryTerm, alias: &str) -> AliasScope {
     match term.alias_modes.get(alias) {
-        Some(AliasModeTarget::Global(scope)) => scope.trim().eq_ignore_ascii_case("global"),
-        Some(AliasModeTarget::Modes(modes)) => matched_mode
+        Some(AliasModeTarget::Global(scope)) => {
+            if scope.trim().eq_ignore_ascii_case("global") {
+                AliasScope::Global
+            } else {
+                AliasScope::ContextOnly
+            }
+        }
+        Some(AliasModeTarget::Modes(modes)) => {
+            let cleaned: Vec<String> = modes
+                .iter()
+                .map(|m| m.trim())
+                .filter(|m| !m.is_empty())
+                .map(str::to_string)
+                .collect();
+            if cleaned.is_empty() {
+                AliasScope::ContextOnly
+            } else {
+                AliasScope::Modes(cleaned)
+            }
+        }
+        None => {
+            if term.context_only {
+                AliasScope::ContextOnly
+            } else {
+                AliasScope::Global
+            }
+        }
+    }
+}
+
+fn is_alias_applicable(term: &GlossaryTerm, alias: &str, matched_mode: Option<&str>) -> bool {
+    match resolve_alias_scope(term, alias) {
+        AliasScope::Global => true,
+        AliasScope::Modes(modes) => matched_mode
             .map(str::trim)
-            .is_some_and(|mode| modes.iter().any(|entry| entry.trim() == mode)),
-        None => !term.context_only,
+            .is_some_and(|mode| modes.iter().any(|entry| entry == mode)),
+        AliasScope::ContextOnly => false,
     }
 }
 
@@ -215,5 +248,44 @@ terms:
         // Unmatched mode: mode-restricted alias "たうり" is not replaced, while global ones are.
         let fallback_output = apply_glossary("たうり とらのまき", &glossary, None);
         assert_eq!(fallback_output, "たうり 虎の巻");
+    }
+
+    #[test]
+    fn resolves_alias_scope_for_all_variants() {
+        let yaml = r#"
+terms:
+  - term: "Tauri v2"
+    aliases: ["たうり", "たうりぶいつー", "無効", "不正"]
+    alias_modes:
+      たうり: [" プログラミング ", ""]
+      たうりぶいつー: global
+      無効: []
+      不正: "unknown"
+  - term: "既定"
+    aliases: ["きてい"]
+  - term: "文脈"
+    aliases: ["ぶんみゃく"]
+    context_only: true
+"#;
+        let glossary = parse_glossary_yaml(yaml).expect("valid YAML");
+        let tauri = &glossary.terms[0];
+        assert_eq!(
+            resolve_alias_scope(tauri, "たうり"),
+            AliasScope::Modes(vec!["プログラミング".to_string()])
+        );
+        assert_eq!(
+            resolve_alias_scope(tauri, "たうりぶいつー"),
+            AliasScope::Global
+        );
+        assert_eq!(resolve_alias_scope(tauri, "無効"), AliasScope::ContextOnly);
+        assert_eq!(resolve_alias_scope(tauri, "不正"), AliasScope::ContextOnly);
+        assert_eq!(
+            resolve_alias_scope(&glossary.terms[1], "きてい"),
+            AliasScope::Global
+        );
+        assert_eq!(
+            resolve_alias_scope(&glossary.terms[2], "ぶんみゃく"),
+            AliasScope::ContextOnly
+        );
     }
 }

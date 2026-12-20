@@ -132,6 +132,8 @@ pub struct AppConfig {
     pub filler_words: Vec<String>,
     /// Global default language output used when no app mode matches.
     pub default_language_output: LanguageOutputMode,
+    /// Global hotkey that captures selection and opens quick glossary registration (`""` = disabled).
+    pub quick_register_hotkey: String,
     /// Global translation target language (e.g. `"en"`).
     pub translation_target_lang: String,
     pub default_output_destination: OutputDestination,
@@ -186,6 +188,7 @@ impl Default for AppConfig {
                 "あのー".to_string(),
             ],
             default_language_output: LanguageOutputMode::JapaneseOnly,
+            quick_register_hotkey: String::new(),
             translation_target_lang: DEFAULT_TRANSLATION_TARGET_LANG.to_string(),
             default_output_destination: OutputDestination::ActiveWindowPaste,
             default_endpoint_url: None,

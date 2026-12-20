@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
 
 use ju_core::features::audio::model::AudioSkipReason;
 use ju_core::features::audio::service::analyze_pcm;
@@ -11,15 +12,16 @@ use ju_core::features::config::service::{
     resolve_mode_behavior, resolve_translation_target_lang, validate_config,
 };
 use ju_core::features::glossary::edit::{
-    add_app_to_mode, add_mode, add_term, alias_collisions, remember_recent_app, remove_alias,
-    remove_app_from_mode, remove_mode, remove_term, EditOutcome, GlossaryDocument,
+    add_app_to_mode, add_mode, add_term, add_term_with_scope, alias_collisions,
+    normalize_quick_alias_candidate, remember_recent_app, remove_alias, remove_app_from_mode,
+    remove_mode, remove_term, EditOutcome, GlossaryDocument,
 };
-use ju_core::features::glossary::model::VoiceGlossary;
+use ju_core::features::glossary::model::{AliasScope, VoiceGlossary};
 use ju_core::features::glossary::service::resolve_mode;
 use ju_core::features::pipeline::model::SkipReason;
 use ju_core::features::pipeline::service::{format_language_output, prepare_japanese_text};
 use ju_core::features::routing::model::OutputPlan;
-use ju_core::features::routing::service::build_output_plan;
+use ju_core::features::routing::service::{build_output_plan, resolve_copy_shortcut};
 use ju_core::features::training::model::{StockSummary, StockedUtterance, UtteranceLogEntry};
 use ju_core::features::training::service::{check_trainable_duration, export_dir_name};
 use ju_core::features::translation::model::TranslationRequest;
@@ -33,8 +35,8 @@ use crate::infra::audio_playback::{AudioPlayback, CpalAudioPlayback, PlaybackFin
 use crate::infra::glossary_editor::{GlossaryEditor, GLOSSARY_BACKUP_DIR_NAME};
 use crate::infra::http_client::EndpointClient;
 use crate::infra::os_adapter::{
-    paste_with_optional_restore, DelayScheduler, HotkeyAction, HotkeyKeyEvent,
-    HotkeyTriggerAdapter, OsAdapter,
+    capture_selection_with_restore, paste_with_optional_restore, DelayScheduler, HotkeyAction,
+    HotkeyKeyEvent, HotkeyTriggerAdapter, OsAdapter,
 };
 use crate::infra::storage::AppStorage;
 use crate::infra::training_store::{AudioSource, ExportResult, TrainingStore};
@@ -51,6 +53,15 @@ pub const MAX_RECENT_APPS: usize = 20;
 pub struct AppCandidates {
     pub recent: Vec<String>,
     pub windows: Vec<String>,
+}
+
+/// Initial context passed to the quick glossary registration popup.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuickRegisterContext {
+    pub initial_alias: String,
+    pub source: String,
+    pub active_app: String,
+    pub matched_mode: Option<String>,
 }
 
 /// Observable runtime state machine of the [`Orchestrator`] (used by tray and status badge UI).
@@ -130,6 +141,7 @@ pub struct Orchestrator {
     active_session: Mutex<Option<RecordingSession>>,
     state_listeners: Mutex<Vec<StateListener>>,
     last_error: Arc<Mutex<Option<String>>>,
+    startup_fatal_error: Mutex<Option<String>>,
     record_seq: AtomicU64,
     pending_http_tasks: Mutex<Vec<JoinHandle<()>>>,
     training: TrainingStore,
@@ -186,6 +198,7 @@ impl Orchestrator {
             active_session: Mutex::new(None),
             state_listeners: Mutex::new(Vec::new()),
             last_error: Arc::new(Mutex::new(None)),
+            startup_fatal_error: Mutex::new(None),
             record_seq: AtomicU64::new(0),
             pending_http_tasks: Mutex::new(Vec::new()),
             training,
@@ -213,6 +226,10 @@ impl Orchestrator {
     }
 
     pub(crate) fn begin_startup(&self) {
+        *self
+            .startup_fatal_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
         self.set_state(AppState::Preparing);
     }
 
@@ -233,9 +250,12 @@ impl Orchestrator {
 
     pub(crate) fn finish_startup(&self) {
         if matches!(self.state(), AppState::Preparing) {
-            let state = self
-                .last_error()
-                .map_or(AppState::Idle, |message| AppState::Error { message });
+            let fatal = self
+                .startup_fatal_error
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            let state = fatal.map_or(AppState::Idle, |message| AppState::Error { message });
             self.set_state(state);
         }
     }
@@ -273,6 +293,11 @@ impl Orchestrator {
             Ok(mut guard) => guard.push(listener),
             Err(poisoned) => poisoned.into_inner().push(listener),
         }
+    }
+
+    /// Returns the active config JSON file name managed by [`AppStorage`].
+    pub fn config_file_name(&self) -> &str {
+        self.storage.config_file_name()
     }
 
     /// Returns a snapshot of the current [`AppConfig`].
@@ -456,13 +481,21 @@ impl Orchestrator {
     pub fn record_error_if_inactive(&self, message: impl Into<String>) -> bool {
         let msg = message.into();
         set_last_error(&self.last_error, msg.clone());
-        let next = AppState::Error { message: msg };
+        let next = AppState::Error {
+            message: msg.clone(),
+        };
         let transitioned = {
             let mut guard = match self.state.lock() {
                 Ok(guard) => guard,
                 Err(poisoned) => poisoned.into_inner(),
             };
-            if matches!(*guard, AppState::Idle | AppState::Error { .. }) {
+            if matches!(*guard, AppState::Preparing) {
+                *self
+                    .startup_fatal_error
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(msg);
+                false
+            } else if matches!(*guard, AppState::Idle | AppState::Error { .. }) {
                 *guard = next.clone();
                 true
             } else {
@@ -553,6 +586,10 @@ impl Orchestrator {
             Ok(mut guard) => *guard = None,
             Err(poisoned) => *poisoned.into_inner() = None,
         }
+        *self
+            .startup_fatal_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
         if matches!(self.state(), AppState::Error { .. }) {
             self.set_state(AppState::Idle);
         }
@@ -617,6 +654,11 @@ impl Orchestrator {
             guard.reset();
         }
         self.set_state(AppState::Error { message: msg });
+    }
+
+    /// Records a warning/error message without transitioning [`AppState`] to `Error`.
+    pub fn record_non_fatal_error(&self, message: impl Into<String>) {
+        set_last_error(&self.last_error, message.into());
     }
 
     /// Translates a global hotkey key press/release into recording start or stop+process.
@@ -1184,6 +1226,79 @@ impl Orchestrator {
         self.edit_glossary(|doc| add_term(doc, term, aliases, context_only, note))
     }
 
+    /// Adds a term (or new aliases to an existing term) with an explicit [`AliasScope`].
+    pub fn add_glossary_term_with_scope(
+        &self,
+        term: &str,
+        aliases: &[String],
+        scope: &AliasScope,
+        note: &str,
+    ) -> JuResult<EditOutcome> {
+        self.edit_glossary(|doc| add_term_with_scope(doc, term, aliases, scope, note))
+    }
+
+    /// Captures an alias candidate from either the active selection or the clipboard.
+    pub fn capture_quick_register_context(
+        &self,
+        from_selection: bool,
+        poll_attempts: usize,
+        poll_interval: Duration,
+    ) -> QuickRegisterContext {
+        if !from_selection {
+            let candidate = self
+                .os_adapter
+                .get_clipboard_text()
+                .ok()
+                .flatten()
+                .and_then(|raw| normalize_quick_alias_candidate(&raw));
+            let (initial_alias, source) = match candidate {
+                Some(text) => (text, "clipboard".to_string()),
+                None => (String::new(), "none".to_string()),
+            };
+            return QuickRegisterContext {
+                initial_alias,
+                source,
+                active_app: String::new(),
+                matched_mode: None,
+            };
+        }
+
+        let active_app = self.os_adapter.active_app_name().unwrap_or_default();
+        let matched_mode = resolve_mode(&self.glossary(), &active_app);
+        let config = self.config();
+        let behavior = resolve_mode_behavior(&config, matched_mode.as_deref());
+        let shortcut = resolve_copy_shortcut(
+            &active_app,
+            &config.wsl_terminal_processes,
+            self.os_adapter.target_os(),
+            behavior.paste_shortcut_override.as_ref(),
+        );
+        if !poll_interval.is_zero() {
+            self.os_adapter
+                .wait_for_modifiers_released(Duration::from_millis(250));
+        }
+        let candidate = capture_selection_with_restore(
+            &*self.os_adapter,
+            &shortcut,
+            config.restore_clipboard,
+            poll_attempts,
+            poll_interval,
+        )
+        .ok()
+        .flatten()
+        .and_then(|raw| normalize_quick_alias_candidate(&raw));
+        let (initial_alias, source) = match candidate {
+            Some(text) => (text, "selection".to_string()),
+            None => (String::new(), "none".to_string()),
+        };
+        QuickRegisterContext {
+            initial_alias,
+            source,
+            active_app,
+            matched_mode,
+        }
+    }
+
     /// Lists `(other term, text)` pairs that overlap the new aliases (no write).
     pub fn check_alias_collisions(
         &self,
@@ -1284,5 +1399,70 @@ impl Orchestrator {
         for handle in handles {
             let _ = handle.await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::infra::audio_capture::MockAudioCapture;
+    use crate::infra::http_client::MockEndpointClient;
+    use crate::infra::os_adapter::{ManualDelayScheduler, MockOsAdapter};
+    use crate::infra::translation_engine::MockTranslationEngine;
+    use crate::infra::whisper_engine::MockWhisperEngine;
+    use ju_core::features::audio::service::TARGET_SAMPLE_RATE_HZ;
+    use ju_core::features::routing::model::TargetOs;
+    use ju_core::shared::clock::FixedClock;
+    use tempfile::TempDir;
+
+    fn build_orchestrator() -> (TempDir, Orchestrator) {
+        let temp = TempDir::new().expect("tempdir");
+        let storage = AppStorage::new(temp.path().join("appdata")).expect("storage");
+        let config = storage.load_or_init_config().expect("config");
+        let orchestrator = Orchestrator::new(
+            storage,
+            config,
+            VoiceGlossary::default(),
+            Arc::new(Mutex::new(MockAudioCapture::new(
+                Vec::new(),
+                Vec::new(),
+                TARGET_SAMPLE_RATE_HZ,
+            ))),
+            Arc::new(Mutex::new(MockWhisperEngine::new("", "test"))),
+            Arc::new(Mutex::new(MockTranslationEngine::new("test"))),
+            Arc::new(MockOsAdapter::new(TargetOs::Windows, "Code.exe")),
+            Arc::new(MockEndpointClient::new()),
+            Arc::new(ManualDelayScheduler::new()),
+            Arc::new(FixedClock::new("2026-12-20T01:02:03Z", 1_797_728_523_000)),
+            None,
+        )
+        .expect("orchestrator");
+        (temp, orchestrator)
+    }
+
+    #[test]
+    fn finish_startup_stays_idle_and_allows_recording_after_non_fatal_error() {
+        let (_temp, orchestrator) = build_orchestrator();
+        orchestrator.begin_startup();
+        orchestrator.record_non_fatal_error("quick hotkey collision");
+        orchestrator.finish_startup();
+
+        assert_eq!(orchestrator.state(), AppState::Idle);
+        assert_eq!(
+            orchestrator.last_error().as_deref(),
+            Some("quick hotkey collision")
+        );
+        assert!(orchestrator.start_recording().is_ok());
+    }
+
+    #[test]
+    fn finish_startup_enters_error_after_fatal_startup_error() {
+        let (_temp, orchestrator) = build_orchestrator();
+        orchestrator.begin_startup();
+        orchestrator.record_error_if_inactive("model missing");
+        orchestrator.finish_startup();
+
+        assert!(matches!(orchestrator.state(), AppState::Error { .. }));
+        assert!(orchestrator.start_recording().is_err());
     }
 }

@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>単語を登録 - ju</title>
+  <link rel="stylesheet" href="quick-glossary.css" />
+</head>
+<body>
+  <main class="quick-shell">
+    <header class="quick-header">
+      <h1>単語を登録</h1>
+      <span id="quick-source-badge" class="source-badge">手入力</span>
+    </header>
+
+    <form id="quick-form" class="quick-form" autocomplete="off">
+      <label class="field">
+        <span>誤認識（別名）</span>
+        <input id="quick-alias" type="text" maxlength="100" placeholder="例: たうり / 誤って認識された語" />
+      </label>
+
+      <label class="field">
+        <span>正しい表記（登録する語）</span>
+        <input id="quick-term" type="text" maxlength="100" placeholder="例: Tauri" />
+      </label>
+
+      <p id="quick-existing-hint" class="hint" hidden></p>
+      <ul id="quick-warnings" class="quick-warnings"></ul>
+
+      <fieldset class="scope-box">
+        <legend>適用先</legend>
+        <div class="scope-radios">
+          <label class="scope-radio">
+            <input type="radio" name="quick-scope" value="global" checked />
+            <span>全アプリ</span>
+          </label>
+          <label class="scope-radio">
+            <input type="radio" name="quick-scope" value="modes" />
+            <span>特定のモード</span>
+          </label>
+          <label class="scope-radio">
+            <input type="radio" name="quick-scope" value="context_only" />
+            <span>文脈のみ（自動置換しない）</span>
+          </label>
+        </div>
+        <div id="quick-modes-panel" class="modes-panel" hidden>
+          <div id="quick-modes-list" class="modes-list"></div>
+          <p id="quick-modes-empty" class="hint" hidden>辞書にモードがまだありません。</p>
+        </div>
+      </fieldset>
+
+      <label class="field">
+        <span>メモ（任意）</span>
+        <input id="quick-note" type="text" maxlength="500" placeholder="補足があれば入力" />
+      </label>
+
+      <p id="quick-feedback" class="quick-feedback" role="status" aria-live="polite"></p>
+
+      <div class="quick-actions">
+        <button id="quick-cancel-btn" type="button" class="btn">キャンセル</button>
+        <button id="quick-submit-btn" type="submit" class="btn btn--primary">登録</button>
+      </div>
+    </form>
+  </main>
+
+  <script src="quick-glossary.js" defer></script>
+</body>
+</html>

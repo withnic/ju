@@ -12,6 +12,15 @@ pub enum AliasModeTarget {
     Modes(Vec<String>),
 }
 
+/// Effective replacement scope of a single glossary alias.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "modes", rename_all = "snake_case")]
+pub enum AliasScope {
+    Global,
+    Modes(Vec<String>),
+    ContextOnly,
+}
+
 /// Single glossary entry imported from `voice-glossary.yaml`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct GlossaryTerm {

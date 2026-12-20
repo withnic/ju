@@ -152,6 +152,12 @@ pub fn validate_config(config: &AppConfig) -> JuResult<()> {
             "hotkey must not be empty".to_string(),
         ));
     }
+    let quick_hotkey = config.quick_register_hotkey.trim();
+    if !quick_hotkey.is_empty() && quick_hotkey.eq_ignore_ascii_case(config.hotkey.trim()) {
+        return Err(JuError::ValidationError(
+            "単語登録ホットキーは録音ホットキーと別のキーを指定してください".to_string(),
+        ));
+    }
 
     validate_path_lexical(&config.model_path, "model_path")?;
     validate_path_lexical(&config.glossary_path, "glossary_path")?;
@@ -897,5 +903,27 @@ mod tests {
         assert_eq!(parsed.len(), MAX_HISTORY_RECORDS);
         assert_eq!(parsed[0].id, "rec-1");
         assert_eq!(parsed[19].id, "rec-20");
+    }
+
+    #[test]
+    fn quick_register_hotkey_defaults_allows_empty_and_rejects_duplicate() {
+        let legacy = parse_config_json(r#"{ "hotkey": "Alt+Space" }"#).expect("legacy");
+        assert_eq!(legacy.quick_register_hotkey, "");
+
+        let configured = AppConfig {
+            quick_register_hotkey: "Ctrl+Alt+G".to_string(),
+            ..AppConfig::default()
+        };
+        assert!(validate_config(&configured).is_ok());
+
+        let duplicate = AppConfig {
+            hotkey: "Alt+Space".to_string(),
+            quick_register_hotkey: "alt+space".to_string(),
+            ..AppConfig::default()
+        };
+        assert!(matches!(
+            validate_config(&duplicate),
+            Err(JuError::ValidationError(_))
+        ));
     }
 }

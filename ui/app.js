@@ -136,6 +136,7 @@
     outputDevices: [],
     translationModelLoaded: false,
     isRecordingHotkey: false,
+    recordingHotkeyTarget: "main",
     hotkeyBeforeRecord: DEFAULT_HOTKEY,
     pendingSingleModifier: null,
     autoSaveTimer: null,
@@ -211,7 +212,7 @@
       void loadTraining();
     } else if (tabName === "diagnostics") {
       void loadDiagnostics();
-    } else if (tabName === "glossary-output") {
+    } else if (tabName === "glossary-output" || tabName === "modes") {
       void loadGlossaryLists();
     }
   }
@@ -232,8 +233,18 @@
 
     const buildVersion = document.getElementById("build-version");
     if (buildVersion && status.app_version) {
-      buildVersion.textContent = "v" + status.app_version + " (" +
-        (status.build_commit || "コミット不明") + ")";
+      const VARIANT_LABELS = {
+        onnx: "ONNX (Kanaria)",
+        cuda: "Whisper (CUDA)",
+        whisper: "Whisper",
+        metal: "Whisper (Metal)",
+        "cuda+onnx": "Whisper (CUDA) + ONNX",
+        "whisper+onnx": "Whisper + ONNX",
+      };
+      const label = VARIANT_LABELS[status.build_variant] || "";
+      buildVersion.textContent = "v" + status.app_version +
+        (label ? " · " + label : "") +
+        " (" + (status.build_commit || "コミット不明") + ")";
       buildVersion.hidden = false;
     }
 
@@ -395,6 +406,51 @@
     return select;
   }
 
+  function findGlossaryMode(name) {
+    const trimmed = (name || "").trim();
+    if (!trimmed) return null;
+    for (let i = 0; i < state.glossaryModes.length; i += 1) {
+      if (state.glossaryModes[i].name === trimmed) return state.glossaryModes[i];
+    }
+    return null;
+  }
+
+  function updateModeMatchStatus(el, modeName) {
+    if (!el) return;
+    const trimmed = (modeName || "").trim();
+    if (!trimmed) {
+      el.textContent = "モード名を入力すると辞書モードとの紐づき状態を表示します。";
+      el.className = "mode-match-status";
+      return;
+    }
+    const mode = findGlossaryMode(trimmed);
+    if (!mode) {
+      el.textContent = "⚠ 辞書の app_modes / hex_modes にモード「" + trimmed + "」が見つかりません（このルールは適用されません）。";
+      el.className = "mode-match-status mode-match-status--warn";
+      return;
+    }
+    const apps = mode.apps || [];
+    if (apps.length === 0) {
+      el.textContent = "⚠ モード「" + trimmed + "」は辞書にありますが、対象アプリが未登録です。";
+      el.className = "mode-match-status mode-match-status--warn";
+      return;
+    }
+    const unmatchedCount = apps.filter(function (a) { return a.maybe_unmatched; }).length;
+    const names = apps.map(function (a) {
+      return a.maybe_unmatched ? a.name + "（※）" : a.name;
+    }).join(", ");
+    if (unmatchedCount === apps.length) {
+      el.textContent = "⚠ 対象アプリがすべて実行ファイル名 (.exe) 以外です（Windows では一致しない可能性があります）: " + names;
+      el.className = "mode-match-status mode-match-status--warn";
+    } else if (unmatchedCount > 0) {
+      el.textContent = "辞書モード一致 · 対象アプリ: " + names + "（一部 ※ は Windows で一致しない可能性があります）";
+      el.className = "mode-match-status";
+    } else {
+      el.textContent = "辞書モード一致 · 対象アプリ: " + names;
+      el.className = "mode-match-status";
+    }
+  }
+
   function renderModeBehaviors() {
     const container = document.getElementById("mode-behaviors-list");
     if (!container || !state.config) return;
@@ -430,15 +486,21 @@
       header.appendChild(delBtn);
       card.appendChild(header);
 
+      const matchStatusEl = document.createElement("p");
+      updateModeMatchStatus(matchStatusEl, mode.mode_name);
+      card.appendChild(matchStatusEl);
+
       const grid = document.createElement("div");
       grid.className = "form-grid two-col";
 
       const nameInput = document.createElement("input");
       nameInput.type = "text";
+      nameInput.setAttribute("list", "glossary-mode-names");
       nameInput.value = mode.mode_name || "";
       nameInput.addEventListener("input", function () {
         mode.mode_name = nameInput.value;
         title.textContent = mode.mode_name ? "モード: " + mode.mode_name : "新規モード #" + String(index + 1);
+        updateModeMatchStatus(matchStatusEl, mode.mode_name);
         scheduleAutoSave(400);
       });
       nameInput.addEventListener("change", function () {
@@ -607,6 +669,9 @@
     syncTranslationSectionVisibility();
     document.getElementById("glossary-path").value = cfg.glossary_path || "";
     document.getElementById("hotkey-input").value = cfg.hotkey || DEFAULT_HOTKEY;
+    setQuickHotkeyInputs(
+      typeof cfg.quick_register_hotkey === "string" ? cfg.quick_register_hotkey : ""
+    );
     document.getElementById("trigger-mode-select").value = cfg.trigger_mode || "hold";
     document.getElementById("min-duration-ms").value = String(
       parseNumberOrDefault(cfg.min_duration_ms, DEFAULT_MIN_DURATION_MS)
@@ -685,6 +750,10 @@
     base.translation_target_lang = resolvedTargetLang;
     base.glossary_path = document.getElementById("glossary-path").value.trim();
     base.hotkey = resolvedHotkey;
+    const quickHotkeyEl =
+      document.getElementById("quick-hotkey-input") ||
+      document.getElementById("glossary-quick-hotkey-input");
+    base.quick_register_hotkey = quickHotkeyEl ? quickHotkeyEl.value.trim() : "";
     base.trigger_mode = document.getElementById("trigger-mode-select").value;
     base.min_duration_ms = resolvedMinDuration;
     base.silence_rms_threshold = resolvedSilenceRms;
@@ -766,6 +835,7 @@
     }
     renderGlossaryTerms();
     renderGlossaryModes();
+    renderModeBehaviors();
     updateGlossaryExistingHint();
   }
 
@@ -816,49 +886,120 @@
     return state.glossaryTerms.filter(function (t) { return t.term === term; }).length;
   }
 
+  function getAliasEntries(term) {
+    if (Array.isArray(term.alias_entries)) {
+      return term.alias_entries;
+    }
+    const fallbackScope = term.context_only ? { kind: "context_only" } : { kind: "global" };
+    return (term.aliases || []).map(function (alias) {
+      return { text: alias, scope: fallbackScope };
+    });
+  }
+
+  function aliasMatchesScopeFilter(entry, filter) {
+    if (!filter || filter === "all") return true;
+    const scope = entry && entry.scope ? entry.scope : { kind: "global" };
+    if (filter === "global") return scope.kind === "global";
+    if (filter === "context_only") return scope.kind === "context_only";
+    if (filter.indexOf("mode:") === 0) {
+      const targetMode = filter.slice(5);
+      return scope.kind === "modes" && Array.isArray(scope.modes) && scope.modes.indexOf(targetMode) >= 0;
+    }
+    return true;
+  }
+
+  function createScopeBadge(text, className, title) {
+    const badge = document.createElement("span");
+    badge.className = "scope-badge " + className;
+    badge.textContent = text;
+    if (title) badge.title = title;
+    return badge;
+  }
+
+  function createAliasChipWithScope(entry, removeLabel, onRemove, knownModes) {
+    const chip = document.createElement("span");
+    chip.className = "chip glossary-chip";
+    const label = document.createElement("span");
+    label.textContent = entry.text;
+    chip.appendChild(label);
+
+    const scope = entry.scope || { kind: "global" };
+    if (scope.kind === "global") {
+      chip.appendChild(createScopeBadge("全アプリ", "scope-badge--global", "すべてのアプリで自動置換"));
+    } else if (scope.kind === "context_only") {
+      chip.appendChild(createScopeBadge("文脈のみ", "scope-badge--context", "自動置換せずヒントとしてのみ保持"));
+    } else if (scope.kind === "modes") {
+      (scope.modes || []).forEach(function (modeName) {
+        const missing = !knownModes.has(modeName);
+        chip.appendChild(
+          createScopeBadge(
+            missing ? modeName + " ※未定義" : modeName,
+            missing ? "scope-badge--missing" : "scope-badge--mode",
+            missing ? "このモードは辞書の app_modes / hex_modes に定義されていません" : "モード「" + modeName + "」でのみ自動置換"
+          )
+        );
+      });
+    }
+
+    chip.appendChild(createRemoveMark(removeLabel, onRemove));
+    return chip;
+  }
+
   function renderGlossaryTerms() {
     const listEl = document.getElementById("glossary-term-list");
     const searchEl = document.getElementById("glossary-term-search");
+    const filterEl = document.getElementById("glossary-scope-filter");
+    const countEl = document.getElementById("glossary-term-count");
     if (!listEl) return;
     clearChildren(listEl);
+
     const query = searchEl ? searchEl.value.trim().toLowerCase() : "";
+    const scopeFilter = filterEl ? filterEl.value : "all";
+    const knownModes = new Set(state.glossaryModes.map(function (m) { return m.name; }));
+
     const shown = state.glossaryTerms.filter(function (t) {
-      if (!query) return true;
-      return [t.term].concat(t.aliases || []).some(function (text) {
+      const entries = getAliasEntries(t);
+      const textMatch = !query || [t.term, t.note || ""].concat(entries.map(function (e) { return e.text; })).some(function (text) {
         return String(text).toLowerCase().indexOf(query) >= 0;
       });
+      if (!textMatch) return false;
+      if (scopeFilter === "all") return true;
+      if (entries.length === 0) {
+        if (scopeFilter === "context_only") return Boolean(t.context_only);
+        if (scopeFilter === "global") return !t.context_only;
+        return false;
+      }
+      return entries.some(function (e) { return aliasMatchesScopeFilter(e, scopeFilter); });
     });
+
+    if (countEl) {
+      countEl.textContent = shown.length === state.glossaryTerms.length
+        ? String(state.glossaryTerms.length) + " 件"
+        : String(shown.length) + " / " + String(state.glossaryTerms.length) + " 件";
+    }
+
     if (shown.length === 0) {
       appendHint(listEl, state.glossaryTerms.length === 0 ? "語がありません" : "一致する語がありません");
       return;
     }
+
     shown.forEach(function (t) {
-      const row = document.createElement("div");
-      row.className = "glossary-row";
+      const card = document.createElement("div");
+      card.className = "glossary-term-card";
+
+      const header = document.createElement("div");
+      header.className = "glossary-term-card__header";
       const name = document.createElement("span");
       name.className = "glossary-row__name";
       name.textContent = t.term;
-      row.appendChild(name);
+      header.appendChild(name);
       if (t.context_only) {
-        const tag = document.createElement("span");
-        tag.className = "glossary-tag";
-        tag.textContent = "文脈のみ";
-        row.appendChild(tag);
+        header.appendChild(createScopeBadge("既定: 文脈のみ", "scope-badge--context", "個別の指定がない別名は自動置換されません"));
       }
-      (t.aliases || []).forEach(function (alias) {
-        row.appendChild(
-          createGlossaryChip(alias, "別名「" + alias + "」を削除", function () {
-            if (!window.confirm("「" + t.term + "」の別名「" + alias + "」を削除します。よろしいですか？")) return;
-            void runGlossaryAction(null, function () {
-              return invoke("remove_glossary_alias", { term: t.term, alias: alias });
-            }, "別名を削除しました");
-          })
-        );
-      });
       const spacer = document.createElement("span");
       spacer.className = "glossary-row__spacer";
-      row.appendChild(spacer);
-      row.appendChild(
+      header.appendChild(spacer);
+      header.appendChild(
         createButton("語を削除", "btn btn--danger", function (event) {
           const count = sameTermCount(t.term);
           const message =
@@ -871,11 +1012,126 @@
           }, "語を削除しました");
         })
       );
-      listEl.appendChild(row);
+      card.appendChild(header);
+
+      if (t.note && t.note.trim()) {
+        const noteEl = document.createElement("div");
+        noteEl.className = "glossary-term-card__note";
+        noteEl.textContent = "メモ: " + t.note.trim();
+        card.appendChild(noteEl);
+      }
+
+      const aliasesWrap = document.createElement("div");
+      aliasesWrap.className = "glossary-term-card__aliases";
+      const entries = getAliasEntries(t);
+      if (entries.length === 0) {
+        appendHint(aliasesWrap, "別名なし");
+      } else {
+        entries.forEach(function (entry) {
+          aliasesWrap.appendChild(
+            createAliasChipWithScope(
+              entry,
+              "別名「" + entry.text + "」を削除",
+              function () {
+                if (!window.confirm("「" + t.term + "」の別名「" + entry.text + "」を削除します。よろしいですか？")) return;
+                void runGlossaryAction(null, function () {
+                  return invoke("remove_glossary_alias", { term: t.term, alias: entry.text });
+                }, "別名を削除しました");
+              },
+              knownModes
+            )
+          );
+        });
+      }
+      card.appendChild(aliasesWrap);
+      listEl.appendChild(card);
+    });
+  }
+
+  function syncNewGlossaryModesUi() {
+    const listEl = document.getElementById("glossary-new-modes-list");
+    const emptyEl = document.getElementById("glossary-new-modes-empty");
+    const modesRadio = document.querySelector('input[name="glossary-new-scope"][value="modes"]');
+    if (!listEl || !emptyEl) return;
+
+    const previouslyChecked = new Set();
+    listEl.querySelectorAll('input[type="checkbox"]:checked').forEach(function (cb) {
+      previouslyChecked.add(cb.value);
+    });
+    clearChildren(listEl);
+
+    if (state.glossaryModes.length === 0) {
+      emptyEl.hidden = false;
+      if (modesRadio) modesRadio.disabled = true;
+    } else {
+      emptyEl.hidden = true;
+      if (modesRadio) modesRadio.disabled = false;
+      state.glossaryModes.forEach(function (m) {
+        const label = document.createElement("label");
+        label.className = "mode-check";
+        const cb = document.createElement("input");
+        cb.type = "checkbox";
+        cb.value = m.name;
+        cb.checked = previouslyChecked.has(m.name);
+        const span = document.createElement("span");
+        span.textContent = m.name;
+        label.appendChild(cb);
+        label.appendChild(span);
+        listEl.appendChild(label);
+      });
+    }
+    syncNewGlossaryScopeVisibility();
+  }
+
+  function syncNewGlossaryScopeVisibility() {
+    const checked = document.querySelector('input[name="glossary-new-scope"]:checked');
+    const panel = document.getElementById("glossary-new-modes-panel");
+    if (panel) panel.hidden = !checked || checked.value !== "modes";
+  }
+
+  function syncGlossaryScopeFilterOptions() {
+    const filterEl = document.getElementById("glossary-scope-filter");
+    if (!filterEl) return;
+    const previous = filterEl.value || "all";
+    clearChildren(filterEl);
+    [
+      { value: "all", label: "すべて" },
+      { value: "global", label: "全アプリ" },
+      { value: "context_only", label: "文脈のみ" },
+    ].forEach(function (item) {
+      const opt = document.createElement("option");
+      opt.value = item.value;
+      opt.textContent = item.label;
+      filterEl.appendChild(opt);
+    });
+    state.glossaryModes.forEach(function (m) {
+      const opt = document.createElement("option");
+      opt.value = "mode:" + m.name;
+      opt.textContent = "モード: " + m.name;
+      filterEl.appendChild(opt);
+    });
+    const hasPrevious = Array.prototype.some.call(filterEl.options, function (opt) {
+      return opt.value === previous;
+    });
+    filterEl.value = hasPrevious ? previous : "all";
+  }
+
+  function syncGlossaryModeDatalist() {
+    const datalist = document.getElementById("glossary-mode-names");
+    if (!datalist) return;
+    clearChildren(datalist);
+    state.glossaryModes.forEach(function (m) {
+      const opt = document.createElement("option");
+      opt.value = m.name;
+      datalist.appendChild(opt);
     });
   }
 
   function renderGlossaryModes() {
+    syncNewGlossaryModesUi();
+    syncGlossaryScopeFilterOptions();
+    syncGlossaryModeDatalist();
+    renderGlossaryTerms();
     const listEl = document.getElementById("glossary-mode-list");
     const selectEl = document.getElementById("glossary-app-mode");
     if (selectEl) {
@@ -940,10 +1196,18 @@
   }
 
   function readNewTermInput() {
+    const checkedRadio = document.querySelector('input[name="glossary-new-scope"]:checked');
+    const scopeKind = checkedRadio ? checkedRadio.value : "global";
+    const selectedModes = [];
+    document.querySelectorAll('#glossary-new-modes-list input[type="checkbox"]:checked').forEach(function (cb) {
+      selectedModes.push(cb.value);
+    });
     return {
       term: document.getElementById("glossary-new-term").value.trim(),
       aliases: splitLines(document.getElementById("glossary-new-aliases").value),
-      contextOnly: document.getElementById("glossary-new-context-only").checked,
+      scopeKind: scopeKind,
+      modes: selectedModes,
+      contextOnly: scopeKind === "context_only",
       note: document.getElementById("glossary-new-note").value.trim(),
     };
   }
@@ -998,19 +1262,37 @@
       setFeedback("表記と別名を入力してください", true);
       return;
     }
+    let scope;
+    if (input.scopeKind === "modes") {
+      if (input.modes.length === 0) {
+        setFeedback("適用するモードを 1 つ以上選んでください", true);
+        return;
+      }
+      scope = { kind: "modes", modes: input.modes };
+    } else if (input.scopeKind === "context_only") {
+      scope = { kind: "context_only" };
+    } else {
+      scope = { kind: "global" };
+    }
     const ok = await runGlossaryAction(event.currentTarget, function () {
       return invoke("add_glossary_term", {
         term: input.term,
         aliases: input.aliases,
         contextOnly: input.contextOnly,
         note: input.note,
+        scope: scope,
       });
     }, "辞書に追加しました");
     if (ok) {
       ["glossary-new-term", "glossary-new-aliases", "glossary-new-note"].forEach(function (id) {
         document.getElementById(id).value = "";
       });
-      document.getElementById("glossary-new-context-only").checked = false;
+      const globalRadio = document.querySelector('input[name="glossary-new-scope"][value="global"]');
+      if (globalRadio) globalRadio.checked = true;
+      document.querySelectorAll('#glossary-new-modes-list input[type="checkbox"]').forEach(function (cb) {
+        cb.checked = false;
+      });
+      syncNewGlossaryScopeVisibility();
       renderAliasWarnings([]);
       updateGlossaryExistingHint();
     }
@@ -2013,23 +2295,52 @@
     return mods;
   }
 
+  function setQuickHotkeyInputs(value) {
+    ["quick-hotkey-input", "glossary-quick-hotkey-input"].forEach(function (id) {
+      const el = document.getElementById(id);
+      if (el) el.value = value;
+    });
+  }
+
+  function hotkeyTargetElements(target) {
+    if (target === "quick-input") {
+      return {
+        input: document.getElementById("quick-hotkey-input"),
+        btn: document.getElementById("record-quick-hotkey-btn"),
+        allowSingleModifier: false,
+      };
+    }
+    if (target === "quick-glossary") {
+      return {
+        input: document.getElementById("glossary-quick-hotkey-input"),
+        btn: document.getElementById("record-glossary-quick-hotkey-btn"),
+        allowSingleModifier: false,
+      };
+    }
+    return {
+      input: document.getElementById("hotkey-input"),
+      btn: document.getElementById("record-hotkey-btn"),
+      allowSingleModifier: true,
+    };
+  }
+
   function stopHotkeyRecording(restoreValue) {
     if (!state.isRecordingHotkey) return;
+    const target = state.recordingHotkeyTarget;
     state.isRecordingHotkey = false;
     state.pendingSingleModifier = null;
     window.removeEventListener("keydown", handleHotkeyCaptureKeyDown, true);
     window.removeEventListener("keyup", handleHotkeyCaptureKeyUp, true);
 
-    const input = document.getElementById("hotkey-input");
-    const btn = document.getElementById("record-hotkey-btn");
-    if (input) {
-      input.classList.remove("hotkey-recording");
+    const els = hotkeyTargetElements(target);
+    if (els.input) {
+      els.input.classList.remove("hotkey-recording");
       if (restoreValue) {
-        input.value = state.hotkeyBeforeRecord;
+        els.input.value = state.hotkeyBeforeRecord;
       }
     }
-    if (btn) {
-      btn.textContent = "キーを記録";
+    if (els.btn) {
+      els.btn.textContent = "キーを記録";
     }
   }
 
@@ -2038,7 +2349,8 @@
     event.preventDefault();
     event.stopPropagation();
 
-    const input = document.getElementById("hotkey-input");
+    const els = hotkeyTargetElements(state.recordingHotkeyTarget);
+    const input = els.input;
     if (!input) {
       stopHotkeyRecording(false);
       return;
@@ -2053,7 +2365,7 @@
 
     if (isModifierCode(event.code)) {
       const sided = sidedModifierName(event.code);
-      if (mods.length === 1 && mods[0] !== "Super" && sided) {
+      if (els.allowSingleModifier && mods.length === 1 && mods[0] !== "Super" && sided) {
         state.pendingSingleModifier = sided;
         input.value = sided + "+... (離すと単体登録)";
       } else {
@@ -2069,9 +2381,17 @@
       setFeedback("このキーはグローバルホットキーとして登録できません: " + String(event.code), true);
       return;
     }
+    if (!els.allowSingleModifier && mods.length === 0) {
+      setFeedback("単語登録ホットキーには Ctrl / Alt / Shift などとの組み合わせを指定してください", true);
+      return;
+    }
 
     const spec = mods.concat([normalized]).join("+");
-    input.value = spec;
+    if (els.allowSingleModifier) {
+      input.value = spec;
+    } else {
+      setQuickHotkeyInputs(spec);
+    }
     stopHotkeyRecording(false);
     scheduleAutoSave(0);
   }
@@ -2082,7 +2402,7 @@
     event.preventDefault();
     event.stopPropagation();
 
-    const input = document.getElementById("hotkey-input");
+    const input = hotkeyTargetElements(state.recordingHotkeyTarget).input;
     const spec = state.pendingSingleModifier;
     if (input && spec) {
       input.value = spec;
@@ -2091,26 +2411,34 @@
     }
   }
 
-  function startHotkeyRecording() {
+  function startHotkeyRecording(target) {
+    const resolvedTarget =
+      target === "quick-input" || target === "quick-glossary" ? target : "main";
     if (state.isRecordingHotkey) {
+      const sameTarget = state.recordingHotkeyTarget === resolvedTarget;
       stopHotkeyRecording(true);
-      setFeedback("ホットキーの変更をキャンセルしました", false);
-      return;
+      if (sameTarget) {
+        setFeedback("ホットキーの変更をキャンセルしました", false);
+        return;
+      }
     }
 
-    const input = document.getElementById("hotkey-input");
-    const btn = document.getElementById("record-hotkey-btn");
-    if (!input) return;
+    const els = hotkeyTargetElements(resolvedTarget);
+    if (!els.input) return;
 
-    state.hotkeyBeforeRecord = input.value.trim() || DEFAULT_HOTKEY;
+    state.recordingHotkeyTarget = resolvedTarget;
+    state.hotkeyBeforeRecord = els.input.value.trim();
+    if (resolvedTarget === "main" && !state.hotkeyBeforeRecord) {
+      state.hotkeyBeforeRecord = DEFAULT_HOTKEY;
+    }
     state.pendingSingleModifier = null;
     state.isRecordingHotkey = true;
-    input.value = "キーを押してください...";
-    input.classList.add("hotkey-recording");
-    if (btn) {
-      btn.textContent = "キャンセル";
+    els.input.value = "キーを押してください...";
+    els.input.classList.add("hotkey-recording");
+    if (els.btn) {
+      els.btn.textContent = "キャンセル";
     }
-    input.focus();
+    els.input.focus();
     window.addEventListener("keydown", handleHotkeyCaptureKeyDown, true);
     window.addEventListener("keyup", handleHotkeyCaptureKeyUp, true);
   }
@@ -2120,6 +2448,12 @@
     const input = document.getElementById("hotkey-input");
     if (!input) return;
     input.value = DEFAULT_HOTKEY;
+    scheduleAutoSave(0);
+  }
+
+  function setQuickHotkey(value) {
+    stopHotkeyRecording(false);
+    setQuickHotkeyInputs(value);
     scheduleAutoSave(0);
   }
 
@@ -2240,12 +2574,12 @@
       void handleOutputLanguageOrBilingualChange(false);
     });
     document.getElementById("hotkey-input").addEventListener("click", function () {
-      if (!state.isRecordingHotkey) {
-        startHotkeyRecording();
+      if (!state.isRecordingHotkey || state.recordingHotkeyTarget !== "main") {
+        startHotkeyRecording("main");
       }
     });
     document.getElementById("hotkey-input").addEventListener("blur", function (event) {
-      if (!state.isRecordingHotkey) return;
+      if (!state.isRecordingHotkey || state.recordingHotkeyTarget !== "main") return;
       const recordBtn = document.getElementById("record-hotkey-btn");
       if (event.relatedTarget && event.relatedTarget === recordBtn) {
         return;
@@ -2253,10 +2587,48 @@
       stopHotkeyRecording(true);
     });
     document.getElementById("record-hotkey-btn").addEventListener("click", function () {
-      startHotkeyRecording();
+      startHotkeyRecording("main");
     });
     document.getElementById("reset-hotkey-btn").addEventListener("click", function () {
       resetHotkeyToDefault();
+    });
+    document.getElementById("quick-hotkey-input").addEventListener("click", function () {
+      if (!state.isRecordingHotkey || state.recordingHotkeyTarget !== "quick-input") {
+        startHotkeyRecording("quick-input");
+      }
+    });
+    document.getElementById("quick-hotkey-input").addEventListener("blur", function (event) {
+      if (!state.isRecordingHotkey || state.recordingHotkeyTarget !== "quick-input") return;
+      const recordBtn = document.getElementById("record-quick-hotkey-btn");
+      if (event.relatedTarget && event.relatedTarget === recordBtn) {
+        return;
+      }
+      stopHotkeyRecording(true);
+    });
+    document.getElementById("record-quick-hotkey-btn").addEventListener("click", function () {
+      startHotkeyRecording("quick-input");
+    });
+    document.getElementById("clear-quick-hotkey-btn").addEventListener("click", function () {
+      setQuickHotkey("");
+    });
+    document.getElementById("glossary-quick-hotkey-input").addEventListener("click", function () {
+      if (!state.isRecordingHotkey || state.recordingHotkeyTarget !== "quick-glossary") {
+        startHotkeyRecording("quick-glossary");
+      }
+    });
+    document.getElementById("glossary-quick-hotkey-input").addEventListener("blur", function (event) {
+      if (!state.isRecordingHotkey || state.recordingHotkeyTarget !== "quick-glossary") return;
+      const recordBtn = document.getElementById("record-glossary-quick-hotkey-btn");
+      if (event.relatedTarget && event.relatedTarget === recordBtn) {
+        return;
+      }
+      stopHotkeyRecording(true);
+    });
+    document.getElementById("record-glossary-quick-hotkey-btn").addEventListener("click", function () {
+      startHotkeyRecording("quick-glossary");
+    });
+    document.getElementById("clear-glossary-quick-hotkey-btn").addEventListener("click", function () {
+      setQuickHotkey("");
     });
     document.getElementById("add-mode-btn").addEventListener("click", function () {
       if (!state.config) return;
@@ -2290,8 +2662,12 @@
     ["glossary-new-term", "glossary-new-aliases"].forEach(function (id) {
       document.getElementById(id).addEventListener("input", scheduleAliasCheck);
     });
+    document.querySelectorAll('input[name="glossary-new-scope"]').forEach(function (radio) {
+      radio.addEventListener("change", syncNewGlossaryScopeVisibility);
+    });
     document.getElementById("glossary-add-btn").addEventListener("click", handleAddGlossaryTerm);
     document.getElementById("glossary-term-search").addEventListener("input", renderGlossaryTerms);
+    document.getElementById("glossary-scope-filter").addEventListener("change", renderGlossaryTerms);
     document.getElementById("glossary-add-mode-btn").addEventListener("click", handleAddGlossaryMode);
     document.getElementById("glossary-add-app-btn").addEventListener("click", handleAddAppToMode);
     document
@@ -2394,6 +2770,9 @@
       if (typeof event.payload === "string") {
         switchTab(event.payload);
       }
+    });
+    await tauri.event.listen("ju:glossary-updated", function () {
+      void loadGlossarySummary();
     });
     await tauri.event.listen("ju://training-playback-ended", function (event) {
       const pb = state.playback;
